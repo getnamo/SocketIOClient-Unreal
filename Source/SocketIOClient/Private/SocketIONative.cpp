@@ -215,15 +215,13 @@ void FSocketIONative::Disconnect()
 	if (bUnbindEventsOnDisconnect)
 	{
 		ClearAllCallbacks();
-		PrivateClient->close();
 	}
 	else
 	{
-		//Clear and re-init map
-		ClearInternalCallbacks();
-		PrivateClient->close();
-		RebindCurrentEventMap();
+		FScopeLock Lock(&EventLock);
+		bRebindOnOpen = true;
 	}
+	PrivateClient->close();
 }
 
 void FSocketIONative::SyncDisconnect()
@@ -239,15 +237,13 @@ void FSocketIONative::SyncDisconnect()
 	if (bUnbindEventsOnDisconnect)
 	{
 		ClearAllCallbacks();
-		PrivateClient->sync_close();
 	}
 	else
 	{
-		//Clear and re-init map
-		ClearInternalCallbacks();
-		PrivateClient->sync_close();
-		RebindCurrentEventMap();
+		FScopeLock Lock(&EventLock);
+		bRebindOnOpen = true;
 	}
+	PrivateClient->sync_close();
 }
 
 void FSocketIONative::SyncShutdown()
@@ -264,7 +260,12 @@ void FSocketIONative::ClearAllCallbacks()
 {
 	PrivateClient->clear_socket_listeners();
 	SetupInternalCallbacks();					//if clear socket listeners cleared our internal callbacks. reset them
-	EventFunctionMap.Empty();
+	{
+		FScopeLock Lock(&EventLock);
+		EventFunctionMap.Empty();
+		NamespaceEventMaps.Empty();
+		bRebindOnOpen = false;
+	}
 
 	OnConnectedCallback = nullptr;
 	OnDisconnectedCallback = nullptr;
@@ -405,12 +406,12 @@ void FSocketIONative::OnEvent(const FString& EventName,
 	const FString& Namespace /*= FString(TEXT("/"))*/,
 	ESIOThreadOverrideOption CallbackThread /*= USE_DEFAULT*/)
 {
-	//Keep track of all the bound native JsonValue functions
+	FScopeLock Lock(&EventLock);
 	FSIOBoundEvent BoundEvent;
 	BoundEvent.Function = CallbackFunction;
 	BoundEvent.Namespace = Namespace;
 	BoundEvent.ThreadOption = CallbackThread;
-	EventFunctionMap.Add(EventName, BoundEvent);
+	EventMapForNamespace(Namespace).Add(EventName, BoundEvent);
 
 	OnRawEvent(EventName, [CallbackFunction](const FString& Event, const sio::message::ptr& RawMessage) {
 		CallbackFunction(Event, USIOMessageConvert::ToJsonValue(RawMessage));
@@ -605,8 +606,9 @@ void FSocketIONative::OnRawBinaryEvent(const FString& EventName, TFunction< void
 
 void FSocketIONative::UnbindEvent(const FString& EventName, const FString& Namespace /*= TEXT("/")*/)
 {
+	FScopeLock Lock(&EventLock);
 	OnRawEvent(EventName, nullptr, Namespace);
-	EventFunctionMap.Remove(EventName);
+	EventMapForNamespace(Namespace).Remove(EventName);
 }
 
 void FSocketIONative::ClearInternalCallbacks()
@@ -625,9 +627,14 @@ void FSocketIONative::SetupInternalCallbacks()
 
 	TWeakPtr<FSocketIONative> WeakSelf = AsShared();
 
-	PrivateClient->set_open_listener(sio::client::con_listener([]()
+	PrivateClient->set_open_listener(sio::client::con_listener([WeakSelf]()
 	{
-		//too early to get session id here so we defer the connection event until we connect to a namespace
+		// The old network thread has finished removing its sockets. Restore handlers
+		// before this thread can process the first event on the new transport.
+		if (TSharedPtr<FSocketIONative> Self = WeakSelf.Pin())
+		{
+			Self->RebindCurrentEventMap();
+		}
 	}));
 
 	PrivateClient->set_close_listener(sio::client::close_listener([WeakSelf](sio::client::close_reason const& reason)
@@ -891,17 +898,39 @@ void FSocketIONative::SetupInternalCallbacks()
 	}));
 }
 
-void FSocketIONative::RebindCurrentEventMap()
+TMap<FString, FSIOBoundEvent>& FSocketIONative::EventMapForNamespace(const FString& Namespace)
 {
-	//The internal listeners are left alone here, nothing clears them
-	for (auto& EventPair : EventFunctionMap)
+	if (Namespace.IsEmpty() || Namespace == TEXT("/"))
 	{
-		const FString& EventName = EventPair.Key;
-		const FSIOBoundEvent EventBind = EventPair.Value;
+		return EventFunctionMap;
+	}
+	// Match sio::client's normalization of "room" and "/room".
+	return NamespaceEventMaps.FindOrAdd(Namespace.StartsWith(TEXT("/")) ? Namespace : TEXT("/") + Namespace);
+}
 
-		OnRawEvent(EventName, [EventBind](const FString& Event, const sio::message::ptr& RawMessage) {
-			EventBind.Function(Event, USIOMessageConvert::ToJsonValue(RawMessage));
-		}, EventBind.Namespace, EventBind.ThreadOption);
+void FSocketIONative::RebindCurrentEventMap(bool bForce)
+{
+	FScopeLock Lock(&EventLock);
+	if (!bForce && !bRebindOnOpen)
+	{
+		return;
+	}
+	bRebindOnOpen = false;
+
+	auto Rebind = [this](const TMap<FString, FSIOBoundEvent>& Bindings)
+	{
+		for (const auto& Pair : Bindings)
+		{
+			const FSIOBoundEvent& Binding = Pair.Value;
+			OnRawEvent(Pair.Key, [Function = Binding.Function](const FString& Event, const sio::message::ptr& RawMessage) {
+				Function(Event, USIOMessageConvert::ToJsonValue(RawMessage));
+			}, Binding.Namespace, Binding.ThreadOption);
+		}
+	};
+	Rebind(EventFunctionMap);
+	for (const auto& Pair : NamespaceEventMaps)
+	{
+		Rebind(Pair.Value);
 	}
 }
 
@@ -925,7 +954,7 @@ void FSocketIONative::SyncPrivateClientToTLSMode(const FString& URL)
 			ClearInternalCallbacks();
 			InitPrivateClient(true, bUsingTLSCertVerification);
 			SetupInternalCallbacks();
-			RebindCurrentEventMap();
+			RebindCurrentEventMap(true);
 		}
 	}
 	//Should not be in TLS mode
@@ -941,7 +970,7 @@ void FSocketIONative::SyncPrivateClientToTLSMode(const FString& URL)
 			ClearInternalCallbacks();
 			InitPrivateClient(false, bUsingTLSCertVerification);
 			SetupInternalCallbacks();
-			RebindCurrentEventMap();
+			RebindCurrentEventMap(true);
 		}
 	}
 }

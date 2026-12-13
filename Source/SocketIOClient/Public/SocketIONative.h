@@ -55,7 +55,7 @@ public:
 	TFunction<void(const FString& Error)> OnErrorCallback;
 	TFunction<void()> OnFailCallback;			
 
-	//Map for all native functions bound to this socket
+	//Default namespace bindings. Use OnEvent and UnbindEvent to update bindings.
 	TMap<FString, FSIOBoundEvent> EventFunctionMap;
 
 	/** Address& Port, Path, Query, Headers, & Auth message */
@@ -419,7 +419,12 @@ protected:
 	/** Linkup PrivateClient callbacks to FSocketIONative */
 	void SetupInternalCallbacks();
 
-	void RebindCurrentEventMap();
+	// Disconnect runs on the caller thread, transport open runs on the network thread.
+	FCriticalSection EventLock;
+	bool bRebindOnOpen = false;
+	TMap<FString, TMap<FString, FSIOBoundEvent>> NamespaceEventMaps;
+	TMap<FString, FSIOBoundEvent>& EventMapForNamespace(const FString& Namespace);
+	void RebindCurrentEventMap(bool bForce = false);
 
 	/** Checks for https prepend */
 	bool IsTLSURL(const FString& URL);
