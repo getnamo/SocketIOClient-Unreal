@@ -457,8 +457,14 @@ namespace sio
             }
         }
 
-        // The reply close() waits for can't arrive without a transport, finish now instead of when the timer runs out
-        if(m_close_pending && m_connection_timer)
+        // No CONNECT reply can arrive on a lost transport. Cancel its timer but
+        // keep the socket and bindings for on_open() to retry on a new transport.
+        if(!m_close_pending)
+        {
+            m_connection_timer.reset();
+        }
+        // An explicit close still finishes after the transport callback.
+        else if(m_connection_timer)
         {
             sio::socket::ptr self = m_client->find_socket(m_nsp);
             if(self)
