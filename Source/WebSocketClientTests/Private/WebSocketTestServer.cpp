@@ -230,6 +230,28 @@ namespace WebSocketTestServer
 			const std::string& Payload = Message->get_payload();
 			if (Message->get_opcode() == websocketpp::frame::opcode::text)
 			{
+				// Socket.IO tests use dedicated paths. Reply to the client's namespace
+				// CONNECT with a handshake and an immediate event on that namespace.
+				if (Payload.rfind("40", 0) == 0)
+				{
+					const std::string& Path = Connection->get_resource();
+					if (Path.rfind("/bad-handshake/", 0) == 0)
+					{
+						Endpoint.send(Hdl, "0{}", websocketpp::frame::opcode::text, Error);
+						return;
+					}
+					if (Path.rfind("/bindings/", 0) == 0)
+					{
+						const std::string Prefix = Payload.rfind("40/room,", 0) == 0 ? "/room," : "";
+						if (Prefix.empty())
+						{
+							Endpoint.send(Hdl, "0{\"sid\":\"engine\"}", websocketpp::frame::opcode::text, Error);
+						}
+						Endpoint.send(Hdl, "40" + Prefix + "{\"sid\":\"socket\"}", websocketpp::frame::opcode::text, Error);
+						Endpoint.send(Hdl, "42" + Prefix + "[\"ready\",true]", websocketpp::frame::opcode::text, Error);
+						return;
+					}
+				}
 				if (Payload.rfind("close:", 0) == 0)
 				{
 					const size_t Split = Payload.find(':', 6);

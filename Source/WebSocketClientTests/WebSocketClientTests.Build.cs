@@ -34,6 +34,8 @@ public class WebSocketClientTests : ModuleRules
 				"Json",
 				"OpenSSL",
 				"SIOJson",
+				"SocketIOClient",
+				"SocketIOLib",
 				"WebSocketLib",
 				"WebSocketClient",
 			}
