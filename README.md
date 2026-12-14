@@ -6,7 +6,9 @@ Socket.IO client plugin for the Unreal Engine.
 
 [Socket.IO](http://socket.io/) is a performant real-time bi-directional communication library. There are two parts, the server written in node.js and the client typically javascript for the web. There are alternative client implementations and this repo uses the [C++11 client library](https://github.com/socketio/socket.io-client-cpp) ported to Unreal.
 
-Socket.IO Lib uses _asio_, _rapidjson_, and _websocketpp_. SIOJson is originally forked from ufna's [VaRest](https://github.com/ufna/VaRest)
+The client speaks [Socket.IO protocol 5](https://socket.io/docs/v4/socket-io-protocol/) over [Engine.IO 4](https://socket.io/docs/v4/engine-io-protocol/) using WebSocket or secure WebSocket. The server must allow WebSocket connections. Polling and WebTransport are unsupported.
+
+The transport uses [WebSocket++ 0.8.2](https://github.com/zaphoyd/websocketpp/releases/tag/0.8.2), standalone Asio and RapidJSON. The private `WebSocketPPCompat` include adapts upstream headers to the existing `asio_sockio` namespace without Boost. SIOJson is originally forked from ufna's [VaRest](https://github.com/ufna/VaRest)
 
 Need plain websockets instead of socket.io? See [Plain WebSocket Client](#plain-websocket-client).
 
@@ -70,6 +72,8 @@ Some features in later versions of this plugin are not supported by earlier vers
  4. Git clone. Repository uses submodules, so recommended command is:
  
 ```git clone https://github.com/getnamo/SocketIOClient-Unreal.git --recurse-submodules```
+
+For an existing checkout, run `git submodule sync --recursive` and then `git submodule update --init --recursive` from the plugin directory after updating. The WebSocket++ submodule now follows the official repository at a pinned revision.
 
  5. Build your project (needs to be c++/mixed) and then the plugin will get built with it.
 
@@ -795,6 +799,27 @@ void USIOTestGameInstance::Shutdown()
 	}
 }
 ```
+
+## High-rate events in C++
+
+`Emit` retains its offline queue. For replaceable updates, use `FSocketIONative::TryEmit` with a byte budget. It returns false if the namespace is disconnected, the budget is nonpositive or queued and locally outstanding encoded bytes would exceed the budget. A successful return means the event was queued. It provides no delivery confirmation, retries or ACK callback.
+
+```cpp
+// Client is an FSocketIONative reference. Snapshot is a TSharedPtr<FJsonValue>.
+if (!Client.TryEmit(TEXT("snapshot"), Snapshot, 256 * 1024))
+{
+    // Keep the newest state locally and try again on a later tick.
+}
+const auto Stats = Client.GetQueueStats();
+```
+
+For an existing namespace, `queued_bytes`, `queued_events` and `oldest_ms` measure encoded packets waiting for the network thread across that connection. `writing_bytes` counts encoded payloads handed to WebSocket++ until the local asynchronous write completes. The admission budget includes `queued_bytes + writing_bytes`. It excludes framing, OS buffers and outstanding replies. `offline_events` and `pending_acks` apply to the selected namespace. A missing namespace returns zeroes. Track your own count of unacknowledged requests when bounding work at the peer. Pending callbacks for a lost session are released on disconnect. There is no independent ACK deadline while connected.
+
+Use `OnRawEvent` with `get_binary()` for shared immutable binary storage. Retain the returned shared pointer for as long as you need the bytes. Treat shared outgoing buffers as immutable after handing them to `EmitRaw`. The TArray overloads keep their owning behavior. Game-thread callbacks drain in FIFO order, up to 64 per task. More than one task may run per frame.
+
+For binary events, the network-thread `OnRawBinaryEvent` buffer is borrowed for the duration of the callback. Copy the bytes if you need them later. Each listener reuses up to 256 KiB of array capacity. Game-thread deliveries have independent storage. The WebSocket client read buffer is 64 KiB plus 512 bytes per connection. The transport can still receive larger frames across multiple reads.
+
+The transport waits for Engine.IO OPEN before reporting a connection. The handshake timeout is 20 seconds. After OPEN, the watchdog uses the server's ping interval plus timeout. Inbound binary reconstruction allows up to 10 attachments, 32,000,000 bytes including the header and 30 seconds from the header. Exceeding these bounds closes the transport. Split larger events at the application layer.
 
 ## Alternative Raw C++ Complex message using sio::message
 

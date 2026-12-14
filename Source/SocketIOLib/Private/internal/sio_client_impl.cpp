@@ -29,6 +29,7 @@
 #include <sstream>
 #include <mutex>
 #include <cmath>
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if SIO_TLS
 #include "Modules/ModuleManager.h"
@@ -90,7 +91,6 @@ namespace sio
         m_client.set_fail_handler(std::bind(&client_impl<client_type>::on_fail, this, _1));
         m_client.set_message_handler(std::bind(&client_impl<client_type>::on_message, this, _1, _2));
         m_packet_mgr.set_decode_callback(std::bind(&client_impl<client_type>::on_decode, this, _1));
-        m_packet_mgr.set_encode_callback(std::bind(&client_impl<client_type>::on_encode, this, _1, _2));
         template_init();
     }
 
@@ -255,9 +255,56 @@ namespace sio
 
     /*************************protected:*************************/
     template<typename client_type>
-    void client_impl<client_type>::send(packet& p)
+    sio::socket::queue_stats client_impl<client_type>::queue_stats()
     {
-        m_packet_mgr.encode(p);
+        lock_guard<mutex> guard(m_outgoing_mutex);
+        sio::socket::queue_stats result;
+        result.queued_bytes = m_queued_bytes;
+        result.writing_bytes = m_writing->load(std::memory_order_relaxed);
+        result.queued_events = m_outgoing.size();
+        if (!m_outgoing.empty())
+            result.oldest_ms = std::chrono::duration_cast<milliseconds>(
+                std::chrono::steady_clock::now() - m_outgoing.front().queued).count();
+        return result;
+    }
+
+    template<typename client_type>
+    bool client_impl<client_type>::try_send(packet& p, size_t max_bytes)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_EncodeAndQueue);
+        // Snapshot mutable application messages before returning to the caller.
+        outgoing_packet item;
+        p.accept(item.header, item.attachments);
+        return enqueue(std::move(item), max_bytes);
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::send_binary(const string& header, const shared_ptr<const string>& data)
+    {
+        outgoing_packet item;
+        item.header = header;
+        item.attachments.push_back(data);
+        enqueue(std::move(item), SIZE_MAX);
+    }
+
+    template<typename client_type>
+    bool client_impl<client_type>::enqueue(outgoing_packet&& item, size_t max_bytes)
+    {
+        item.bytes = item.header.size();
+        for (const auto& data : item.attachments) item.bytes += data->size();
+
+        {
+            lock_guard<mutex> guard(m_outgoing_mutex);
+            if (!opened() || item.bytes > max_bytes || m_queued_bytes > max_bytes - item.bytes ||
+                m_writing->load(std::memory_order_relaxed) > max_bytes - item.bytes - m_queued_bytes) return false;
+            item.queued = std::chrono::steady_clock::now();
+            m_queued_bytes += item.bytes;
+            m_outgoing.emplace_back(std::move(item));
+            if (m_drain_scheduled) return true;
+            m_drain_scheduled = true;
+        }
+        get_io_service().post([this] { drain_outgoing(); });
+        return true;
     }
 
     template<typename client_type>
@@ -387,6 +434,7 @@ namespace sio
             m_reconn_timer->cancel();
             m_reconn_timer.reset();
         }
+        clear_timers();
         if (m_con.expired())
         {
             DEBUG_LOG(LogTemp, Warning, TEXT("close_impl::Error: No active session: %s"), *FString(reason.c_str()));
@@ -399,52 +447,85 @@ namespace sio
     }
 
     template<typename client_type>
-    void client_impl<client_type>::send_impl(shared_ptr<const string> const& payload_ptr, frame::opcode::value opcode)
+    void client_impl<client_type>::discard_outgoing()
     {
-        if (m_con_state == con_opened)
+        lock_guard<mutex> guard(m_outgoing_mutex);
+        m_outgoing.clear();
+        m_queued_bytes = 0;
+        m_writing = std::make_shared<std::atomic<size_t>>(0);
+        m_drain_scheduled = false;
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::drain_outgoing()
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_DrainOutgoing);
+        lib::error_code ec;
+        auto connection = m_client.get_con_from_hdl(m_con, ec);
+        if (ec || !connection || !opened()) return discard_outgoing();
+
+        // A header and its attachments are one queue item. Never interleave
+        // producers, and yield between bounded bursts for reads and heartbeats.
+        size_t bytes = 0;
+        for (unsigned count = 0; count < 64 && bytes < 256 * 1024; ++count)
         {
-            lib::error_code ec;
-            m_client.send(m_con, *payload_ptr, opcode, ec);
+            outgoing_packet item;
+            {
+                lock_guard<mutex> guard(m_outgoing_mutex);
+                if (m_outgoing.empty())
+                {
+                    m_drain_scheduled = false;
+                    return;
+                }
+                item = std::move(m_outgoing.front());
+                m_outgoing.pop_front();
+                m_queued_bytes -= item.bytes;
+                // Transfer credit without an admission gap between the two queues.
+                m_writing->fetch_add(item.bytes, std::memory_order_relaxed);
+                connection->account_event(m_writing, item.bytes);
+            }
+            if (!opened()) return discard_outgoing();
+            bytes += item.bytes;
+            // Transfer ownership of the encoded header. Attachment pointers may be
+            // shared with the application, so they must remain immutable.
+            auto header = connection->get_message(frame::opcode::text, 0);
+            header->get_raw_payload().swap(item.header);
+            header->set_compressed(true);
+            ec = connection->send_data(*connection, header);
+            for (const auto& attachment : item.attachments)
+            {
+                if (ec) break;
+                ec = connection->send_data(*connection, *attachment, frame::opcode::binary);
+            }
             if (ec)
             {
-                //DEBUG_LOG(LogTemp, Warning, TEXT("close_impl::Error: Send failed,reason: %s"), *FString(ec.message().c_str()));
+                discard_outgoing();
+                return protocol_error("Failed to send Socket.IO packet");
             }
         }
+        get_io_service().post([this] { drain_outgoing(); });
     }
 
     template<typename client_type>
-    void client_impl<client_type>::ping(const asio_sockio::error_code& ec)
+    void client_impl<client_type>::arm_watchdog(milliseconds delay)
     {
-        if (ec || m_con.expired())
-        {
-            if (ec != asio_sockio::error::operation_aborted)
-                //LOG("ping exit,con is expired?" << m_con.expired() << ",ec:" << ec.message() << endl);
-            return;
-        }
-        packet p(packet::frame_ping);
-        m_packet_mgr.encode(p, [&](bool /*isBin*/, shared_ptr<const string> payload)
-            {
-                lib::error_code ec;
-                this->m_client.send(this->m_con, *payload, frame::opcode::text, ec);
-            });
         if (!m_ping_timeout_timer)
+            m_ping_timeout_timer.reset(new asio_sockio::steady_timer(get_io_service()));
+        asio_sockio::error_code error;
+        m_ping_timeout_timer->expires_from_now(delay, error);
+        m_ping_timeout_timer->async_wait([this](const asio_sockio::error_code& ec)
         {
-            m_ping_timeout_timer.reset(new asio_sockio::steady_timer(m_client.get_io_service()));
-            std::error_code timeout_ec;
-            m_ping_timeout_timer->expires_from_now(milliseconds(m_ping_timeout), timeout_ec);
-            m_ping_timeout_timer->async_wait(std::bind(&client_impl<client_type>::timeout_pong, this, std::placeholders::_1));
-        }
+            if (!ec && m_ping_timeout_timer && m_ping_timeout_timer->expiry() <= std::chrono::steady_clock::now())
+                protocol_error(opened() ? "Ping timeout" : "Handshake timeout");
+        });
     }
 
     template<typename client_type>
-    void client_impl<client_type>::timeout_pong(const asio_sockio::error_code& ec)
+    void client_impl<client_type>::protocol_error(const char* reason)
     {
-        if (ec)
-        {
-            return;
-        }
-        LOG("Pong timeout" << endl);
-        m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::close_impl, this, close::status::policy_violation, "Pong timeout"));
+        if (m_con_state != con_opening && m_con_state != con_opened) return;
+        m_packet_mgr.reset();
+        close_impl(close::status::policy_violation, reason);
     }
 
     template<typename client_type>
@@ -580,13 +661,11 @@ namespace sio
             return;
         }
 
-        LOG("Connected." << endl);
-        m_con_state = con_opened;
+        // A WebSocket upgrade alone does not establish an Engine.IO session.
         m_con = con;
-        m_reconn_made = 0;
-        this->sockets_invoke_void(socket_on_open());
-        this->socket("");
-        if (m_open_listener)m_open_listener();
+        lib::error_code ec;
+        if (auto connection = m_client.get_con_from_hdl(con, ec)) connection->enable_low_latency();
+        arm_watchdog(milliseconds(20000));
     }
 
     template<typename client_type>
@@ -607,7 +686,9 @@ namespace sio
         }
 
         m_con.reset();
+        discard_outgoing();
         this->clear_timers();
+        m_packet_mgr.reset();
         client::close_reason reason;
 
         // If we initiated the close, no matter what the close status was,
@@ -644,78 +725,81 @@ namespace sio
     template<typename client_type>
     void client_impl<client_type>::on_message(connection_hdl, message_ptr msg)
     {
-        if (m_ping_timeout_timer) {
-            asio_sockio::error_code ec;
-            m_ping_timeout_timer->expires_from_now(milliseconds(m_ping_timeout), ec);
-            m_ping_timeout_timer->async_wait(std::bind(&client_impl<client_type>::timeout_pong, this, std::placeholders::_1));
+        if (m_con_state == con_closing || m_con_state == con_closed || !m_ping_timeout_timer) return;
+        TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_DecodeAndDispatch);
+        const bool binary = msg->get_opcode() == frame::opcode::binary;
+        const auto& payload = msg->get_payload();
+        if (m_con_state == con_opening && (binary || payload.empty() || payload[0] != '0'))
+            return protocol_error("Expected Engine.IO OPEN");
+        const bool was_incomplete = m_packet_mgr.incomplete();
+        if (!m_packet_mgr.put_payload(std::move(msg->get_raw_payload()), binary))
+            return protocol_error("Invalid Socket.IO packet");
+
+        if (!was_incomplete && m_packet_mgr.incomplete())
+        {
+            // Keep one outstanding wait across a burst. A completed event should
+            // not allocate, cancel and post another Asio handler for every header.
+            m_attachment_deadline = std::chrono::steady_clock::now() + milliseconds(30000);
+            if (!m_attachment_timer)
+            {
+                m_attachment_timer.reset(new asio_sockio::steady_timer(get_io_service()));
+                wait_for_attachments();
+            }
         }
-        // Parse the incoming message according to socket.IO rules
-        m_packet_mgr.put_payload(msg->get_payload());
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::wait_for_attachments()
+    {
+        m_attachment_timer->expires_at(m_attachment_deadline);
+        m_attachment_timer->async_wait([this](const asio_sockio::error_code& ec)
+        {
+            if (ec || !m_attachment_timer) return;
+            if (!m_packet_mgr.incomplete()) m_attachment_timer.reset();
+            else if (std::chrono::steady_clock::now() < m_attachment_deadline) wait_for_attachments();
+            else protocol_error("Incomplete binary event");
+        });
     }
 
     template<typename client_type>
     void client_impl<client_type>::on_handshake(message::ptr const& message)
     {
-        if (message && message->get_flag() == message::flag_object)
+        if (m_con_state != con_opening || !message || message->get_flag() != message::flag_object)
+            return protocol_error("Invalid Engine.IO OPEN");
+        const auto& values = message->get_map();
+        const auto sid = values.find("sid");
+        if (sid == values.end() || !sid->second || sid->second->get_flag() != message::flag_string ||
+            sid->second->get_string().empty()) return protocol_error("Missing session ID");
+
+        auto duration = [&values](const char* key, unsigned fallback) -> unsigned
         {
-            const object_message* obj_ptr = static_cast<object_message*>(message.get());
-            const map<string, message::ptr>* values = &(obj_ptr->get_map());
-            auto it = values->find("sid");
-            if (it != values->end() && it->second && it->second->get_flag() == message::flag_string) {
-                m_sid = static_pointer_cast<string_message>(it->second)->get_string();
-            }
-            else
-            {
-                goto failed;
-            }
-            it = values->find("pingInterval");
-            if (it != values->end() && it->second && it->second->get_flag() == message::flag_integer) {
-                m_ping_interval = (unsigned)static_pointer_cast<int_message>(it->second)->get_int();
-            }
-            else
-            {
-                m_ping_interval = 25000;
-            }
-            it = values->find("pingTimeout");
+            auto it = values.find(key);
+            if (it == values.end()) return fallback;
+            if (!it->second || it->second->get_flag() != message::flag_integer) return fallback;
+            auto n = it->second->get_int();
+            return n > 0 && n <= INT_MAX ? static_cast<unsigned>(n) : fallback;
+        };
+        m_ping_interval = duration("pingInterval", 25000);
+        m_ping_timeout = duration("pingTimeout", 20000);
 
-            if (it != values->end() && it->second && it->second->get_flag() == message::flag_integer) {
-                m_ping_timeout = (unsigned)static_pointer_cast<int_message>(it->second)->get_int();
-            }
-            else
-            {
-                m_ping_timeout = 60000;
-            }
-
-            return;
-        }
-    failed:
-        //just close it.
-        m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::close_impl, this, close::status::policy_violation, "Handshake error"));
+        m_sid = sid->second->get_string();
+        con_state expected = con_opening;
+        if (!m_con_state.compare_exchange_strong(expected, con_opened)) return;
+        m_reconn_made = 0;
+        arm_watchdog(milliseconds(m_ping_interval) + milliseconds(m_ping_timeout));
+        this->sockets_invoke_void(socket_on_open());
+        this->socket("");
+        if (m_open_listener) m_open_listener();
     }
 
     template<typename client_type>
     void client_impl<client_type>::on_ping()
     {
-        packet p(packet::frame_pong);
-        m_packet_mgr.encode(p, [&](bool /*isBin*/, shared_ptr<const string> payload)
-            {
-                // Mirror send_impl()/ping(): only send when the connection is OPEN and use
-                // the non-throwing error_code overload. The throwing overload aborts the whole
-                // process if a server PING lands on a connection that is mid-teardown
-                // (websocketpp throws invalid_state/bad_connection, which is unhandled on the
-                // asio network thread). A dropped PONG on a closing connection is harmless.
-                if (m_con_state == con_opened)
-                {
-                    lib::error_code ec;
-                    this->m_client.send(this->m_con, *payload, frame::opcode::text, ec);
-                }
-            });
-
-        if (m_ping_timeout_timer)
-        {
-            m_ping_timeout_timer->cancel();
-            m_ping_timeout_timer.reset();
-        }
+        if (!opened()) return;
+        // A PONG racing teardown must not throw from the network thread.
+        lib::error_code ec;
+        m_client.send(m_con, "3", frame::opcode::text, ec);
+        arm_watchdog(milliseconds(m_ping_interval) + milliseconds(m_ping_timeout));
     }
 
     template<typename client_type>
@@ -733,8 +817,7 @@ namespace sio
             this->on_handshake(p.get_message());
             break;
         case packet::frame_close:
-            //FIXME how to deal?
-            this->close_impl(close::status::abnormal_close, "End by server");
+            this->close_impl(close::status::going_away, "End by server");
             break;
         case packet::frame_ping:
             this->on_ping();
@@ -746,16 +829,9 @@ namespace sio
     }
 
     template<typename client_type>
-    void client_impl<client_type>::on_encode(bool isBinary, shared_ptr<const string> const& payload)
-    {
-        LOG("encoded payload length:" << payload->length() << endl);
-        m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::send_impl, this, payload, isBinary ? frame::opcode::binary : frame::opcode::text));
-    }
-
-    template<typename client_type>
     void client_impl<client_type>::clear_timers()
     {
-        LOG("clear timers" << endl);
+        m_attachment_timer.reset();
         asio_sockio::error_code ec;
         if (m_ping_timeout_timer)
         {

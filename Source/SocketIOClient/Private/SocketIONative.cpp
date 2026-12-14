@@ -9,9 +9,61 @@
 #include "sio_message.h"
 #include "sio_socket.h"
 #include "Misc/ScopeLock.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include <deque>
+
+// Serialize events, ACKs and lifecycle notifications through the same FIFO.
+// A burst schedules one task at a time. No user code runs under the lock.
+struct FSocketIONative::FCallbackQueue : TSharedFromThis<FCallbackQueue>
+{
+	FCriticalSection Lock;
+	std::deque<TFunction<void()>> Pending;
+	bool bScheduled = false;
+
+	void Enqueue(TFunction<void()> Callback)
+	{
+		{
+			FScopeLock Guard(&Lock);
+			Pending.emplace_back(MoveTemp(Callback));
+			if (bScheduled) return;
+			bScheduled = true;
+		}
+		Schedule();
+	}
+
+	void Schedule()
+	{
+		FCULambdaRunnable::RunShortLambdaOnGameThread([Queue = AsShared()] { Queue->Drain(); });
+	}
+
+	void Drain()
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_GameCallbacks);
+		TArray<TFunction<void()>, TInlineAllocator<64>> Batch;
+		{
+			FScopeLock Guard(&Lock);
+			while (Batch.Num() < 64 && !Pending.empty())
+			{
+				Batch.Add(MoveTemp(Pending.front()));
+				Pending.pop_front();
+			}
+		}
+		for (auto& Callback : Batch) Callback();
+		{
+			FScopeLock Guard(&Lock);
+			if (Pending.empty())
+			{
+				bScheduled = false;
+				return;
+			}
+		}
+		Schedule();
+	}
+};
 
 FSocketIONative::FSocketIONative(const bool bForceTLS, const bool bShouldVerifyTLSCertificate)
 {
+	GameCallbacks = MakeShared<FCallbackQueue>();
 	PrivateClient = nullptr;
 	SessionId = TEXT("Invalid");
 	LastSessionId = TEXT("None");
@@ -278,6 +330,12 @@ void FSocketIONative::ClearAllCallbacks()
 
 void FSocketIONative::Emit(const FString& EventName, const TSharedPtr<FJsonValue>& Message /*= nullptr*/, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
+	EmitMessage(EventName, USIOMessageConvert::ToSIOMessage(Message), MoveTemp(CallbackFunction), Namespace);
+}
+
+void FSocketIONative::EmitMessage(const FString& EventName, const sio::message::ptr& Message,
+	TFunction<void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction, const FString& Namespace)
+{
 	TFunction<void(const sio::message::list&)> RawCallback = nullptr;
 
 	//Only bind the raw callback if we pass in a callback ourselves;
@@ -286,6 +344,7 @@ void FSocketIONative::Emit(const FString& EventName, const TSharedPtr<FJsonValue
 		RawCallback = [CallbackFunction](const sio::message::list& MessageList)
 		{
 			TArray<TSharedPtr<FJsonValue>> ValueArray;
+			ValueArray.Reserve(MessageList.size());
 
 			for (uint32 i = 0; i < MessageList.size(); i++)
 			{
@@ -301,8 +360,8 @@ void FSocketIONative::Emit(const FString& EventName, const TSharedPtr<FJsonValue
 
 	EmitRaw(
 		EventName,
-		USIOMessageConvert::ToSIOMessage(Message),
-		RawCallback,
+		Message,
+		MoveTemp(RawCallback),
 		Namespace);
 }
 
@@ -313,22 +372,24 @@ void FSocketIONative::Emit(const FString& EventName, const TSharedPtr<FJsonObjec
 
 void FSocketIONative::Emit(const FString& EventName, const FString& StringMessage /*= FString()*/, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
-	Emit(EventName, MakeShareable(new FJsonValueString(StringMessage)), CallbackFunction, Namespace);
+	EmitMessage(EventName, sio::string_message::create(USIOMessageConvert::StdString(StringMessage)), MoveTemp(CallbackFunction), Namespace);
 }
 
 void FSocketIONative::Emit(const FString& EventName, double NumberMessage, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
-	Emit(EventName, MakeShareable(new FJsonValueNumber(NumberMessage)), CallbackFunction, Namespace);
+	EmitMessage(EventName, sio::double_message::create(NumberMessage), MoveTemp(CallbackFunction), Namespace);
 }
 
 void FSocketIONative::Emit(const FString& EventName, bool BooleanMessage, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
-	Emit(EventName, MakeShareable(new FJsonValueBoolean(BooleanMessage)), CallbackFunction, Namespace);
+	EmitMessage(EventName, sio::bool_message::create(BooleanMessage), MoveTemp(CallbackFunction), Namespace);
 }
 
 void FSocketIONative::Emit(const FString& EventName, const TArray<uint8>& BinaryMessage, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
-	Emit(EventName, MakeShareable(new FJsonValueBinary(BinaryMessage)), CallbackFunction, Namespace);
+	auto Bytes = std::make_shared<std::string>();
+	if (BinaryMessage.Num()) Bytes->assign(reinterpret_cast<const char*>(BinaryMessage.GetData()), BinaryMessage.Num());
+	EmitMessage(EventName, sio::binary_message::create(Bytes), MoveTemp(CallbackFunction), Namespace);
 }
 
 void FSocketIONative::Emit(const FString& EventName, const TArray<TSharedPtr<FJsonValue>>& ArrayMessage, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
@@ -349,7 +410,7 @@ void FSocketIONative::Emit(const FString& EventName, TFunction< void(const TArra
 
 void FSocketIONative::Emit(const FString& EventName, const SIO_TEXT_TYPE StringMessage /*= TEXT("")*/, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= TEXT("/")*/)
 {
-	Emit(EventName, MakeShareable(new FJsonValueString(FString(StringMessage))), CallbackFunction, Namespace);
+	Emit(EventName, FString(StringMessage), MoveTemp(CallbackFunction), Namespace);
 }
 
 void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list& MessageList /*= nullptr*/, TFunction<void(const sio::message::list&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
@@ -374,7 +435,7 @@ void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list
 				//Callback on game thread
 				if (Self->bCallbackOnGameThread)
 				{
-					FCULambdaRunnable::RunShortLambdaOnGameThread([CallbackFunction, response]
+					Self->GameCallbacks->Enqueue([CallbackFunction, response]
 					{
 						if (CallbackFunction)
 						{
@@ -396,9 +457,26 @@ void FSocketIONative::EmitRaw(const FString& EventName, const sio::message::list
 		RawCallback);
 }
 
+bool FSocketIONative::TryEmit(const FString& EventName, const TSharedPtr<FJsonValue>& Message, int64 MaxQueuedBytes, const FString& Namespace)
+{
+	if (MaxQueuedBytes <= 0 || !PrivateClient->opened()) return false;
+	auto Socket = PrivateClient->find_socket(USIOMessageConvert::StdString(Namespace));
+	return Socket && Socket->try_emit(
+		USIOMessageConvert::StdString(EventName), USIOMessageConvert::ToSIOMessage(Message), static_cast<size_t>(MaxQueuedBytes));
+}
+
+sio::socket::queue_stats FSocketIONative::GetQueueStats(const FString& Namespace) const
+{
+	auto Socket = PrivateClient->find_socket(USIOMessageConvert::StdString(Namespace));
+	return Socket ? Socket->get_queue_stats() : sio::socket::queue_stats{};
+}
+
 void FSocketIONative::EmitRawBinary(const FString& EventName, uint8* Data, int32 DataLength, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
-	PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->emit(USIOMessageConvert::StdString(EventName), std::make_shared<std::string>((char*)Data, DataLength));
+	if (DataLength < 0 || (!Data && DataLength)) return;
+	auto Bytes = std::make_shared<std::string>();
+	if (DataLength) Bytes->assign(reinterpret_cast<const char*>(Data), DataLength);
+	PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->emit(USIOMessageConvert::StdString(EventName), Bytes);
 }
 
 void FSocketIONative::OnEvent(const FString& EventName, 
@@ -450,15 +528,13 @@ void FSocketIONative::OnRawEvent(const FString& EventName,
 		PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->on(
 			USIOMessageConvert::StdString(EventName),
 			sio::socket::event_listener_aux(
-			[SafeFunction, bCallbackThisEventOnGameThread](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
+			[SafeFunction, SafeName = EventName, bCallbackThisEventOnGameThread, Queue = GameCallbacks](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
 			{
 				if (SafeFunction != nullptr)
 				{
-					const FString SafeName = USIOMessageConvert::FStringFromStd(name);
-
 					if (bCallbackThisEventOnGameThread)
 					{
-						FCULambdaRunnable::RunShortLambdaOnGameThread([SafeFunction, SafeName, data]
+						Queue->Enqueue([SafeFunction, SafeName, data]
 							{
 								SafeFunction(SafeName, data);
 							});
@@ -537,13 +613,13 @@ void FSocketIONative::OnRawError(TFunction< void(const sio::message::ptr&)> Call
 
 		PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->on_error(
 			sio::socket::error_listener(
-				[SafeFunction, bCallbackThisEventOnGameThread](sio::message::ptr const& error)
+				[SafeFunction, bCallbackThisEventOnGameThread, Queue = GameCallbacks](sio::message::ptr const& error)
 				{
 					if (SafeFunction != nullptr)
 					{
 						if (bCallbackThisEventOnGameThread)
 						{
-							FCULambdaRunnable::RunShortLambdaOnGameThread([SafeFunction, error]
+							Queue->Enqueue([SafeFunction, error]
 								{
 									SafeFunction(error);
 								});
@@ -567,7 +643,8 @@ void FSocketIONative::OnRawBinaryEvent(const FString& EventName, TFunction< void
 	PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->on(
 		USIOMessageConvert::StdString(EventName),
 		sio::socket::event_listener_aux(
-			[WeakSelf, SafeFunction](std::string const& name, sio::message::ptr const& data, bool isAck, sio::message::list &ack_resp)
+			[WeakSelf, SafeFunction, SafeName = EventName, Buffer = TArray<uint8>()]
+			(std::string const&, sio::message::ptr const& data, bool, sio::message::list&) mutable
 	{
 		TSharedPtr<FSocketIONative> Self = WeakSelf.Pin();
 		if (!Self.IsValid())
@@ -575,19 +652,18 @@ void FSocketIONative::OnRawBinaryEvent(const FString& EventName, TFunction< void
 			return;
 		}
 
-		const FString SafeName = USIOMessageConvert::FStringFromStd(name);
-
 		//Construct raw buffer
 		if (data && data->get_flag() == sio::message::flag_binary)
 		{
-			TArray<uint8> Buffer;
-			int32 BufferSize = data->get_binary()->size();
-			auto MessageBuffer = data->get_binary();
-			Buffer.Append((uint8*)(MessageBuffer->data()), BufferSize);
+			// Each binding runs serially on its connection's I/O thread.
+			// Only synchronous callbacks borrow storage across deliveries.
+			const auto& Bytes = *data->get_binary();
+			Buffer.Reset(static_cast<int32>(Bytes.size()));
+			Buffer.Append(reinterpret_cast<const uint8*>(Bytes.data()), static_cast<int32>(Bytes.size()));
 
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([SafeFunction, SafeName, Buffer]
+				Self->GameCallbacks->Enqueue([SafeFunction, SafeName, Buffer = MoveTemp(Buffer)]
 				{
 					SafeFunction(SafeName, Buffer);
 				});
@@ -595,6 +671,7 @@ void FSocketIONative::OnRawBinaryEvent(const FString& EventName, TFunction< void
 			else
 			{
 				SafeFunction(SafeName, Buffer);
+				if (Buffer.Max() > 256 * 1024) Buffer.Empty();
 			}
 		}
 		else
@@ -662,7 +739,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		{
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, DisconnectReason]
+				Self->GameCallbacks->Enqueue([WeakSelf, DisconnectReason]
 				{
 					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
@@ -707,7 +784,7 @@ void FSocketIONative::SetupInternalCallbacks()
 			{
 				if (Self->bCallbackOnGameThread)
 				{
-					FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf]
+					Self->GameCallbacks->Enqueue([WeakSelf]
 					{
 						if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 						{
@@ -735,7 +812,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		{
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, Namespace]
+				Self->GameCallbacks->Enqueue([WeakSelf, Namespace]
 				{
 					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
@@ -775,7 +852,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		{
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, Namespace]
+				Self->GameCallbacks->Enqueue([WeakSelf, Namespace]
 				{
 					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
@@ -809,7 +886,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		{
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf]
+				Self->GameCallbacks->Enqueue([WeakSelf]
 				{
 					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
@@ -843,7 +920,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		{
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, Error]
+				Self->GameCallbacks->Enqueue([WeakSelf, Error]
 				{
 					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{
@@ -879,7 +956,7 @@ void FSocketIONative::SetupInternalCallbacks()
 		{
 			if (Self->bCallbackOnGameThread)
 			{
-				FCULambdaRunnable::RunShortLambdaOnGameThread([WeakSelf, num, delay]
+				Self->GameCallbacks->Enqueue([WeakSelf, num, delay]
 				{
 					if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 					{

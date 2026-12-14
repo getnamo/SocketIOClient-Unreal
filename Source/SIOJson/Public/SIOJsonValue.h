@@ -37,6 +37,9 @@ class SIOJSON_API FJsonValueBinary : public FJsonValue
 public:
 	FJsonValueBinary(const TArray<uint8>& InBinary) : Value(InBinary) { Type = EJson::String; }	//pretends to be none
 
+	FJsonValueBinary(TArray<uint8>&& InBinary) : Value(MoveTemp(InBinary)) { Type = EJson::String; }
+	const TArray<uint8>& GetBinaryView() const { return Value; }
+
 	virtual bool TryGetString(FString& OutString) const override 
 	{
 		//OutString = FString::FromHexBlob(Value.GetData(), Value.Num());	//HEX encoding

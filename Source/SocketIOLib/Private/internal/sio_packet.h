@@ -7,9 +7,9 @@
 
 #ifndef SIO_PACKET_H
 #define SIO_PACKET_H
-#include <sstream>
 #include "sio_message.h"
 #include <functional>
+#include <optional>
 
 namespace sio
 {
@@ -49,6 +49,8 @@ namespace sio
         int _pack_id;
         message::ptr _message;
         unsigned _pending_buffers;
+        string _binary_json;
+        message::ptr _single_event_name;
         vector<shared_ptr<const string> > _buffers;
     public:
         packet(string const& nsp, message::ptr const& msg, int pack_id = -1, bool isAck = false);//message type constructor.
@@ -63,9 +65,17 @@ namespace sio
 
         type get_type() const;
 
-        bool parse(string const& payload_ptr);//return true if need to parse buffer.
+        message::ptr const& single_event_name() const { return _single_event_name; }
+        bool incomplete() const { return _pending_buffers != 0; }
 
-        bool parse_buffer(string const& buf_payload);
+        // One validated event shape per connection. Never retain its binary payload.
+        struct binary_shape
+        {
+            string json;
+            message::ptr name;
+        };
+        bool parse(const string& payload, const binary_shape& last);
+        void append_buffer(string&& payload, binary_shape& last);
 
         bool accept(string& payload_ptr, vector<shared_ptr<const string> >& buffers); //return true if has binary buffers.
 
@@ -73,35 +83,28 @@ namespace sio
 
         message::ptr const& get_message() const;
 
-        unsigned get_pack_id() const;
+        int get_pack_id() const;
 
-        static bool is_message(string const& payload_ptr);
-        static bool is_text_message(string const& payload_ptr);
-        static bool is_binary_message(string const& payload_ptr);
     };
 
     class packet_manager
     {
     public:
-        typedef function<void(bool, shared_ptr<const string> const&)> encode_callback_function;
         typedef  function<void(packet const&)> decode_callback_function;
 
         void set_decode_callback(decode_callback_function const& decode_callback);
 
-        void set_encode_callback(encode_callback_function const& encode_callback);
-
-        void encode(packet& pack, encode_callback_function const& override_encode_callback = encode_callback_function()) const;
-
-        void put_payload(string const& payload);
+        bool put_payload(string&& payload, bool binary);
+        bool incomplete() const { return m_partial_packet.has_value(); }
 
         void reset();
 
     private:
         decode_callback_function m_decode_callback;
 
-        encode_callback_function m_encode_callback;
-
-        std::unique_ptr<packet> m_partial_packet;
+        std::optional<packet> m_partial_packet;
+        packet::binary_shape m_last_binary;
+        size_t m_partial_bytes = 0;
     };
 }
 #endif

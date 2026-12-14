@@ -112,6 +112,9 @@ namespace sio
         // Like socket(), but returns a copy. socket()'s reference points into the socket map, which the network thread erases from when a namespace closes.
         sio::socket::ptr socket_shared(const std::string& nsp = "");
         
+        // Unlike socket_shared(), a lookup never joins an unregistered namespace.
+        sio::socket::ptr find_socket(const std::string& nsp = "");
+
         // Closes the connection
         void close();
         

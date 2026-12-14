@@ -3,6 +3,7 @@
 #include "WebSocketLibClient.h"
 #include "WebSocketLibIncludes.h"
 #include "WebSocketLibInternal.h"
+#include "SIOWritePolicy.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/ScopeLock.h"
@@ -42,8 +43,8 @@ namespace WebSocketLib
 		typedef websocketpp::transport::asio::endpoint<transport_config> transport_type;
 	};
 
-	typedef websocketpp::client<websocketpp::config::asio_client> FPlainClient;
-	typedef websocketpp::client<FTlsClientConfig> FTlsClient;
+	typedef websocketpp::client<sio_transport::WriteConfig<websocketpp::config::asio_client>> FPlainClient;
+	typedef websocketpp::client<sio_transport::WriteConfig<FTlsClientConfig>> FTlsClient;
 
 	//Close frames carry at most 123 bytes of reason
 	static const size_t MaxCloseReasonBytes = 123;
@@ -101,7 +102,7 @@ namespace WebSocketLib
 
 		virtual bool Start(const FWebSocketLibConnectParams& Params, FString& OutError) = 0;
 		virtual void Close(uint16 Code, const std::string& Reason) = 0;
-		virtual bool Send(std::shared_ptr<const std::string> Payload, bool bBinary) = 0;
+		virtual bool Send(std::shared_ptr<std::string> Payload, bool bBinary) = 0;
 
 		/** False on timeout */
 		virtual bool WaitUntilFinished(float TimeoutSeconds) = 0;
@@ -345,7 +346,7 @@ namespace WebSocketLib
 			});
 		}
 
-		virtual bool Send(std::shared_ptr<const std::string> Payload, bool bBinary) override
+		virtual bool Send(std::shared_ptr<std::string> Payload, bool bBinary) override
 		{
 			if (State != EState::Open)
 			{
@@ -355,7 +356,15 @@ namespace WebSocketLib
 			Endpoint.get_io_service().post([this, Payload, bBinary]()
 			{
 				websocketpp::lib::error_code Error;
-				Endpoint.send(Handle, *Payload, bBinary ? websocketpp::frame::opcode::binary : websocketpp::frame::opcode::text, Error);
+				auto Connection = Endpoint.get_con_from_hdl(Handle, Error);
+				if (!Error && Connection)
+				{
+					// This buffer belongs solely to this send. WebSocket++ still validates and masks it.
+					auto Frame = Connection->get_message(bBinary ? websocketpp::frame::opcode::binary : websocketpp::frame::opcode::text, 0);
+					Frame->get_raw_payload().swap(*Payload);
+					Frame->set_compressed(true);
+					Error = Connection->send_data(*Connection, Frame);
+				}
 				if (Error)
 				{
 					UE_LOG(LogWebSocketLib, Warning, TEXT("Send failed: %s"), *ToFString(Error.message()));
@@ -435,6 +444,7 @@ namespace WebSocketLib
 			//websocketpp only fills get_subprotocol() on the server side, read the client's from the response
 			websocketpp::lib::error_code Error;
 			FConnectionPtr Connection = Endpoint.get_con_from_hdl(Hdl, Error);
+			if (Connection) Connection->enable_low_latency();
 			const FString Protocol = Connection ? ToFString(Connection->get_response_header("Sec-WebSocket-Protocol")) : FString();
 			Callbacks->Call(&FWebSocketLibCallbacks::OnOpen, Protocol);
 		}
@@ -780,7 +790,7 @@ void FWebSocketLibClient::SyncClose(int32 StatusCode, const FString& Reason, flo
 bool FWebSocketLibClient::SendText(const FString& Message)
 {
 	std::shared_ptr<WebSocketLib::IConnection> Connection = Impl->GetConnection();
-	return Connection && Connection->Send(std::make_shared<const std::string>(WebSocketLib::ToStd(Message)), false);
+	return Connection && Connection->Send(std::make_shared<std::string>(WebSocketLib::ToStd(Message)), false);
 }
 
 bool FWebSocketLibClient::SendBinary(const uint8* Data, int64 NumBytes)
@@ -790,9 +800,9 @@ bool FWebSocketLibClient::SendBinary(const uint8* Data, int64 NumBytes)
 	{
 		return false;
 	}
-	std::shared_ptr<const std::string> Payload = (Data && NumBytes > 0) ?
-		std::make_shared<const std::string>(reinterpret_cast<const char*>(Data), (size_t)NumBytes) :
-		std::make_shared<const std::string>();
+	std::shared_ptr<std::string> Payload = (Data && NumBytes > 0) ?
+		std::make_shared<std::string>(reinterpret_cast<const char*>(Data), (size_t)NumBytes) :
+		std::make_shared<std::string>();
 	return Connection->Send(Payload, true);
 }
 

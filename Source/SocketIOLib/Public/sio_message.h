@@ -113,6 +113,8 @@ namespace sio
         message(flag f):_flag(f){}
     };
 
+    // Keep constructors non-public. Moving a factory-created value into make_shared
+    // gives each node and its control block a single allocation.
     class null_message : public message
     {
     protected:
@@ -124,7 +126,7 @@ namespace sio
     public:
         static message::ptr create()
         {
-            return ptr(new null_message());
+            return std::make_shared<null_message>(null_message());
         }
     };
 
@@ -141,7 +143,7 @@ namespace sio
     public:
         static message::ptr create(bool v)
         {
-            return ptr(new bool_message(v));
+            return std::make_shared<bool_message>(bool_message(v));
         }
 
         bool get_bool() const
@@ -162,7 +164,7 @@ namespace sio
     public:
         static message::ptr create(int64_t v)
         {
-            return ptr(new int_message(v));
+            return std::make_shared<int_message>(int_message(v));
         }
 
         int64_t get_int() const
@@ -187,7 +189,7 @@ namespace sio
     public:
         static message::ptr create(double v)
         {
-            return ptr(new double_message(v));
+            return std::make_shared<double_message>(double_message(v));
         }
 
         double get_double() const
@@ -211,12 +213,12 @@ namespace sio
     public:
         static message::ptr create(std::string const& v)
         {
-            return ptr(new string_message(v));
+            return std::make_shared<string_message>(string_message(v));
         }
 
         static message::ptr create(std::string&& v)
         {
-            return ptr(new string_message(std::move(v)));
+            return std::make_shared<string_message>(string_message(std::move(v)));
         }
 
         std::string const& get_string() const
@@ -235,7 +237,7 @@ namespace sio
     public:
         static message::ptr create(std::shared_ptr<const std::string> const& v)
         {
-            return ptr(new binary_message(v));
+            return std::make_shared<binary_message>(binary_message(v));
         }
 
         std::shared_ptr<const std::string> const& get_binary() const
@@ -254,7 +256,7 @@ namespace sio
     public:
         static message::ptr create()
         {
-            return ptr(new array_message());
+            return std::make_shared<array_message>(array_message());
         }
 
         void push(message::ptr const& message)
@@ -347,7 +349,7 @@ namespace sio
     public:
         static message::ptr create()
         {
-            return ptr(new object_message());
+            return std::make_shared<object_message>(object_message());
         }
 
         void insert(const std::string & key,message::ptr const& message)
@@ -550,6 +552,7 @@ namespace sio
         message::ptr to_array_message(std::string const& event_name) const
         {
             message::ptr arr = array_message::create();
+            arr->get_vector().reserve(1 + m_vector.size());
             arr->get_vector().push_back(string_message::create(event_name));
             arr->get_vector().insert(arr->get_vector().end(),m_vector.begin(),m_vector.end());
             return arr;

@@ -338,6 +338,13 @@ public:
 		TFunction<void(const sio::message::list&)> CallbackFunction = nullptr,
 		const FString& Namespace = TEXT("/"));
 
+	/** Enqueue only while connected and within the encoded queue and local write budget. No ACK or offline retry. */
+	bool TryEmit(const FString& EventName, const TSharedPtr<FJsonValue>& Message, int64 MaxQueuedBytes,
+		const FString& Namespace = TEXT("/"));
+
+	/** Transport queue plus this namespace's offline event and pending ACK counts. */
+	sio::socket::queue_stats GetQueueStats(const FString& Namespace = TEXT("/")) const;
+
 	/**
 	* Emit an optimized binary message
 	*
@@ -413,6 +420,9 @@ public:
 
 protected:
 
+	void EmitMessage(const FString& EventName, const sio::message::ptr& Message,
+		TFunction<void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction, const FString& Namespace);
+
 	/** Currently a no-op: sio's client_impl never overrides clear_socket_listeners(), so no listener is cleared */
 	void ClearInternalCallbacks();
 
@@ -453,5 +463,7 @@ protected:
 	/** Bumped by SetQuery, so a Connect() queued before it doesn't overwrite the newer query */
 	uint32 QueryVersion = 0;
 
+	struct FCallbackQueue;
+	TSharedPtr<FCallbackQueue> GameCallbacks;
 	TSharedPtr<sio::client> PrivateClient;
 };

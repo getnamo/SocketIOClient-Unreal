@@ -166,6 +166,11 @@ namespace sio
         return m_impl->socket_shared(nsp);
     }
     
+    socket::ptr client::find_socket(const std::string& nsp)
+    {
+        return m_impl->find_socket(nsp.empty() || nsp.front() != '/' ? "/" + nsp : nsp);
+    }
+
     // Closes the connection
     void client::close()
     {

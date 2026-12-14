@@ -10,22 +10,22 @@ TSharedPtr<FJsonValue> USIOMessageConvert::ToJsonValue(const sio::message::ptr& 
 {
 	if (Message == nullptr)
 	{
-		return MakeShareable(new FJsonValueNull());
+		return MakeShared<FJsonValueNull>();
 	}
 
 	auto flag = Message->get_flag();
 
 	if (flag == sio::message::flag_integer)
 	{
-		return MakeShareable(new FJsonValueNumber(Message->get_int()));
+		return MakeShared<FJsonValueNumber>(Message->get_int());
 	}
 	else if (flag == sio::message::flag_double)
 	{
-		return MakeShareable(new FJsonValueNumber(Message->get_double()));
+		return MakeShared<FJsonValueNumber>(Message->get_double());
 	}
 	else if (flag == sio::message::flag_string)
 	{
-		return MakeShareable(new FJsonValueString(FStringFromStd(Message->get_string())));
+		return MakeShared<FJsonValueString>(FStringFromStd(Message->get_string()));
 	}
 	else if (flag == sio::message::flag_binary)
 	{
@@ -33,45 +33,46 @@ TSharedPtr<FJsonValue> USIOMessageConvert::ToJsonValue(const sio::message::ptr& 
 		TArray<uint8> Buffer;
 		Buffer.Append((uint8*)(Message->get_binary()->data()), Message->get_binary()->size());
 		
-		return MakeShareable(new FJsonValueBinary(Buffer));
+		return MakeShared<FJsonValueBinary>(MoveTemp(Buffer));
 	}
 	else if (flag == sio::message::flag_array)
 	{
-		auto MessageVector = Message->get_vector();
+		const auto& MessageVector = Message->get_vector();
 		TArray< TSharedPtr<FJsonValue> > InArray;
 
 		InArray.Reset(MessageVector.size());
 
-		for (auto ItemMessage : MessageVector)
+		for (const auto& ItemMessage : MessageVector)
 		{
 			InArray.Add(ToJsonValue(ItemMessage));
 		}
 		
-		return MakeShareable(new FJsonValueArray(InArray));
+		return MakeShared<FJsonValueArray>(MoveTemp(InArray));
 	}
 	else if (flag == sio::message::flag_object)
 	{
-		auto  MessageMap = Message->get_map();
-		TSharedPtr<FJsonObject> InObject = MakeShareable(new FJsonObject());
+		const auto& MessageMap = Message->get_map();
+		TSharedPtr<FJsonObject> InObject = MakeShared<FJsonObject>();
+		InObject->Values.Reserve(static_cast<int32>(MessageMap.size()));
 
-		for (auto MapPair : MessageMap)
+		for (const auto& MapPair : MessageMap)
 		{
 			InObject->SetField(FStringFromStd(MapPair.first), ToJsonValue(MapPair.second));
 		}
 
-		return MakeShareable(new FJsonValueObject(InObject));
+		return MakeShared<FJsonValueObject>(InObject);
 	}
 	else if (flag == sio::message::flag_boolean)
 	{
-		return MakeShareable(new FJsonValueBoolean(Message->get_bool()));
+		return MakeShared<FJsonValueBoolean>(Message->get_bool());
 	}
 	else if (flag == sio::message::flag_null)
 	{
-		return MakeShareable(new FJsonValueNull());
+		return MakeShared<FJsonValueNull>();
 	}
 	else 
 	{
-		return MakeShareable(new FJsonValueNull());
+		return MakeShared<FJsonValueNull>();
 	}
 }
 
@@ -95,12 +96,12 @@ sio::message::ptr USIOMessageConvert::ToSIOMessage(const TSharedPtr<FJsonValue>&
 	{
 		if (FJsonValueBinary::IsBinary(JsonValue))
 		{
-			const TArray<uint8> BinaryArray = FJsonValueBinary::AsBinary(JsonValue);
+			const auto& BinaryArray = StaticCastSharedPtr<FJsonValueBinary>(JsonValue)->GetBinaryView();
 			if (BinaryArray.Num() == 0)
 			{
 				return sio::binary_message::create(std::make_shared<std::string>());
 			}
-			return sio::binary_message::create(std::make_shared<std::string>((char*)BinaryArray.GetData(), BinaryArray.Num()));
+			return sio::binary_message::create(std::make_shared<std::string>(reinterpret_cast<const char*>(BinaryArray.GetData()), BinaryArray.Num()));
 		}
 		else
 		{
@@ -117,10 +118,11 @@ sio::message::ptr USIOMessageConvert::ToSIOMessage(const TSharedPtr<FJsonValue>&
 	}
 	else if (JsonValue->Type == EJson::Array)
 	{
-		auto ValueArray = JsonValue->AsArray();
+		const auto& ValueArray = JsonValue->AsArray();
 		auto ArrayMessage = sio::array_message::create();
+		ArrayMessage->get_vector().reserve(ValueArray.Num());
 
-		for (auto ItemValue : ValueArray)
+		for (const auto& ItemValue : ValueArray)
 		{
 			//must use get_vector() for each
 			ArrayMessage->get_vector().push_back(ToSIOMessage(ItemValue));
@@ -157,7 +159,8 @@ sio::message::ptr USIOMessageConvert::ToSIOMessage(const TSharedPtr<FJsonValue>&
 //We assume utf8 in transport
 std::string USIOMessageConvert::StdString(const FString& UEString)
 {
-	return std::string(TCHAR_TO_UTF8(*UEString));
+	FTCHARToUTF8 Converted(*UEString, UEString.Len());
+	return std::string(Converted.Get(), Converted.Length());
 }
 
 FString USIOMessageConvert::FStringFromStd(const std::string& StdString)

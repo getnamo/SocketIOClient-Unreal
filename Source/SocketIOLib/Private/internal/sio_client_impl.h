@@ -35,6 +35,7 @@
 #include "Windows/AllowWindowsPlatformAtomics.h"
 #endif
 
+#include "SIOFrameMask.h"
 #include <websocketpp/client.hpp>
 #include <asio/system_timer.hpp>
 
@@ -64,10 +65,14 @@
 	typedef websocketpp::config::asio_client client_config;
 #endif //DEBUG
 #include <asio/deadline_timer.hpp>
+#include "SIOWritePolicy.h"
 
 #include <memory>
 #include <map>
 #include <thread>
+#include <chrono>
+#include <atomic>
+#include <deque>
 
 #include "sio_client.h"
 #include "sio_packet.h"
@@ -82,9 +87,9 @@ class ISslCertificateManager;
     {
         using namespace websocketpp;
 
-        typedef websocketpp::client<client_config> client_type_no_tls;
+        typedef websocketpp::client<sio_transport::WriteConfig<client_config>> client_type_no_tls;
 #if SIO_TLS
-        typedef websocketpp::client<client_config_tls> client_type_tls;
+        typedef websocketpp::client<sio_transport::WriteConfig<client_config_tls>> client_type_tls;
 #endif
 
         class client_impl_base {
@@ -132,7 +137,10 @@ class ISslCertificateManager;
             virtual void set_reconnect_delay_max(unsigned millis) {};
 
             // used by sio::socket
-            virtual void send(packet& p) {};
+            virtual void send(packet& p) = 0;
+            virtual bool try_send(packet& p, size_t max_bytes) = 0;
+            virtual void send_binary(const std::string& header, const std::shared_ptr<const std::string>& data) = 0;
+            virtual sio::socket::queue_stats queue_stats() = 0;
             virtual void remove_socket(std::string const& nsp) {};
             // Unlike socket(), never creates the socket — returns null if the
             // namespace is not (or no longer) registered.
@@ -240,7 +248,10 @@ class ISslCertificateManager;
 #endif
 
     public:
-        void send(packet& p);
+        void send(packet& p) override { try_send(p, SIZE_MAX); }
+        bool try_send(packet& p, size_t max_bytes) override;
+        void send_binary(const std::string& header, const std::shared_ptr<const std::string>& data) override;
+        sio::socket::queue_stats queue_stats() override;
 
         void remove_socket(std::string const& nsp);
 
@@ -267,11 +278,26 @@ class ISslCertificateManager;
 
         void close_impl(close::status::value const& code, std::string const& reason);
 
-        void send_impl(std::shared_ptr<const std::string> const& payload_ptr, frame::opcode::value opcode);
+        struct outgoing_packet
+        {
+            std::string header;
+            std::vector<std::shared_ptr<const std::string>> attachments;
+            size_t bytes = 0;
+            std::chrono::steady_clock::time_point queued;
+        };
+        std::mutex m_outgoing_mutex;
+        std::deque<outgoing_packet> m_outgoing;
+        size_t m_queued_bytes = 0;
+        std::shared_ptr<std::atomic<size_t>> m_writing = std::make_shared<std::atomic<size_t>>(0);
+        bool m_drain_scheduled = false;
+        bool enqueue(outgoing_packet&& item, size_t max_bytes);
+        void drain_outgoing();
+        void discard_outgoing();
 
-        void ping(const asio_sockio::error_code& ec);
-
-        void timeout_pong(const asio_sockio::error_code& ec);
+        std::chrono::steady_clock::time_point m_attachment_deadline;
+        void wait_for_attachments();
+        void arm_watchdog(std::chrono::milliseconds delay);
+        void protocol_error(const char* reason);
 
         void timeout_reconnect(asio_sockio::error_code const& ec);
 
@@ -284,7 +310,6 @@ class ISslCertificateManager;
         void sockets_invoke_void(void (sio::socket::* fn)(void));
 
         void on_decode(packet const& pack);
-        void on_encode(bool isBinary, shared_ptr<const string> const& payload);
 
         //websocket callbacks
         void on_fail(connection_hdl con);
@@ -331,9 +356,10 @@ class ISslCertificateManager;
 
         std::unique_ptr<asio_sockio::steady_timer> m_ping_timeout_timer;
 
+        std::unique_ptr<asio_sockio::steady_timer> m_attachment_timer;
         std::unique_ptr<asio_sockio::steady_timer> m_reconn_timer;
 
-        con_state m_con_state;
+        std::atomic<con_state> m_con_state;
 
         client::con_listener m_open_listener;
         client::con_listener m_fail_listener;

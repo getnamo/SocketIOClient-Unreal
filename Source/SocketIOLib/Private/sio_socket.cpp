@@ -27,6 +27,7 @@
 #include <asio/steady_timer.hpp>
 #include <asio/error_code.hpp>
 #include <queue>
+#include <climits>
 #include <chrono>
 #include <cstdarg>
 #include <functional>
@@ -46,19 +47,9 @@ namespace sio
     class event_adapter
     {
     public:
-        static void adapt_func(socket::event_listener_aux  const& func, event& event)
-        {
-            func(event.get_name(),event.get_message(),event.need_ack(),event.get_ack_message_impl());
-        }
-        
-        static inline socket::event_listener do_adapt(socket::event_listener_aux const& func)
-        {
-            return std::bind(&event_adapter::adapt_func, func,std::placeholders::_1);
-        }
-        
         static inline event create_event(std::string const& nsp,std::string const& name,message::list&& message,bool need_ack)
         {
-            return event(nsp,name,message,need_ack);
+            return event(nsp,name,std::move(message),need_ack);
         }
     };
     
@@ -99,7 +90,6 @@ namespace sio
             m_ack_message = std::move(ack_message);
     }
     
-    inline
     event::event(std::string const& nsp,std::string const& name,message::list&& messages,bool need_ack):
         m_nsp(nsp),
         m_name(name),
@@ -108,7 +98,6 @@ namespace sio
     {
     }
 
-    inline
     event::event(std::string const& nsp,std::string const& name,message::list const& messages,bool need_ack):
         m_nsp(nsp),
         m_name(name),
@@ -122,7 +111,6 @@ namespace sio
         return m_ack_message;
     }
     
-    inline
     message::list& event::get_ack_message_impl()
     {
         return m_ack_message;
@@ -159,6 +147,9 @@ namespace sio
 
         void connect();
 
+        queue_stats get_queue_stats();
+        bool try_emit(const std::string& name, const message::list& messages, size_t max_bytes);
+
         void emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack);
         
         std::string const& get_namespace() const {return m_nsp;}
@@ -180,11 +171,17 @@ namespace sio
     private:
         
         // Message Parsing callbacks.
-        void on_socketio_event(const std::string& nsp, int msgId,const std::string& name, message::list&& message);
+        void on_socketio_event(const packet& p);
         void on_socketio_ack(int msgId, message::list const& message);
         void on_socketio_error(message::ptr const& err_message);
         
-        event_listener get_bind_listener_locked(string const& event);
+        struct binding
+        {
+            event_listener full;
+            event_listener_aux first;
+        };
+        using binding_ptr = std::shared_ptr<const binding>;
+        binding_ptr get_bind_listener_locked(string const& event);
         
         void ack(int msgId, string const& name, message::list const& ack_message);
         
@@ -194,13 +191,14 @@ namespace sio
         
         void send_packet(packet& p);
         
-        static event_listener s_null_event_listener;
+
         
-        static unsigned int s_global_event_id;
+        // ACK IDs are namespace-local and serialized with the callback map.
+        unsigned m_next_ack = 1;
         
         sio::client_impl_base *m_client;
         
-        bool m_connected;
+        std::atomic<bool> m_connected;
         // Namespace connect was rejected by the server (connect error). Like the JS client, don't
         // re-send it on transport (re)open until connect() is called explicitly.
         std::atomic<bool> m_rejected;
@@ -211,7 +209,7 @@ namespace sio
         
         std::map<unsigned int, std::function<void (message::list const&)> > m_acks;
         
-        std::map<std::string, event_listener> m_event_binding;
+        std::map<std::string, binding_ptr> m_event_binding;
         
         error_listener m_error_listener;
         
@@ -226,6 +224,9 @@ namespace sio
         std::atomic<bool> m_close_invoked;
 
         std::queue<packet> m_packet_queue;
+        // Protected by m_packet_mutex. The namespace is fixed for this socket.
+        std::string m_binary_name;
+        std::string m_binary_header;
         
         std::mutex m_event_mutex;
 
@@ -236,13 +237,18 @@ namespace sio
     
     void socket::impl::on(std::string const& event_name,event_listener_aux const& func)
     {
-        this->on(event_name,event_adapter::do_adapt(func));
+        auto listener = std::make_shared<binding>();
+        listener->first = func;
+        std::lock_guard<std::mutex> guard(m_event_mutex);
+        m_event_binding[event_name] = std::move(listener);
     }
     
     void socket::impl::on(std::string const& event_name,event_listener const& func)
     {
+        auto listener = std::make_shared<binding>();
+        listener->full = func;
         std::lock_guard<std::mutex> guard(m_event_mutex);
-        m_event_binding[event_name] = func;
+        m_event_binding[event_name] = std::move(listener);
     }
     
     void socket::impl::off(std::string const& event_name)
@@ -290,26 +296,47 @@ namespace sio
     {
         
     }
-    
-    unsigned int socket::impl::s_global_event_id = 1;
-    
+
     void socket::impl::emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack)
     {
-        NULL_GUARD(m_client);
-        message::ptr msg_ptr = msglist.to_array_message(name);
+        // Serialize ACK registration with disconnect and offline queue admission.
+        std::lock_guard<std::mutex> pending(m_packet_mutex);
+        if (!m_client) return;
         int pack_id;
         if(ack)
         {
-            pack_id = s_global_event_id++;
             std::lock_guard<std::mutex> guard(m_event_mutex);
+            do
+            {
+                pack_id = static_cast<int>(m_next_ack);
+                m_next_ack = m_next_ack == INT_MAX ? 0 : m_next_ack + 1;
+            } while (m_acks.count(pack_id));
             m_acks[pack_id] = ack;
         }
         else
         {
             pack_id = -1;
         }
-        packet p(m_nsp, msg_ptr,pack_id);
-        send_packet(p);
+        // Only the attachment changes for an unacknowledged single-binary
+        // stream. Build the header with the normal encoder, including escaping.
+        if (m_connected && !ack && msglist.size() == 1 && msglist[0] &&
+            msglist[0]->get_flag() == message::flag_binary && msglist[0]->get_binary() &&
+            name.size() <= 128 && m_nsp.size() <= 128)
+        {
+            if (m_binary_header.empty() || m_binary_name != name)
+            {
+                packet first(m_nsp, msglist.to_array_message(name));
+                std::vector<std::shared_ptr<const std::string>> attachments;
+                m_binary_header.clear();
+                first.accept(m_binary_header, attachments);
+                m_binary_name = name;
+            }
+            m_client->send_binary(m_binary_header, msglist[0]->get_binary());
+            return;
+        }
+        packet p(m_nsp, msglist.to_array_message(name), pack_id);
+        if (m_connected) m_client->send(p);
+        else m_packet_queue.push(std::move(p));
     }
     
     void socket::impl::send_connect()
@@ -387,26 +414,20 @@ namespace sio
             m_connection_timer->cancel();
             m_connection_timer.reset();
         }
-        if(!m_connected)
         {
-            m_connected = true;
-            m_client->on_socket_opened(m_nsp);
-
-            while (true) {
-				m_packet_mutex.lock();
-				if(m_packet_queue.empty())
-				{
-					m_packet_mutex.unlock();
-					return;
-				}
-				sio::packet front_pack = std::move(m_packet_queue.front());
+            std::lock_guard<std::mutex> guard(m_packet_mutex);
+            if (m_connected || !m_client) return;
+            // Drain before publishing the connection so live emits cannot overtake offline events.
+            while (!m_packet_queue.empty())
+            {
+                m_client->send(m_packet_queue.front());
                 m_packet_queue.pop();
-				m_packet_mutex.unlock();
-				m_client->send(front_pack);
             }
+            m_connected = true;
         }
+        m_client->on_socket_opened(m_nsp);
     }
-    
+
     void socket::impl::on_close()
     {
         // The close-timer callback (io thread) and ~client_impl's direct call
@@ -418,27 +439,31 @@ namespace sio
         }
         NULL_GUARD(m_client);
         sio::client_impl_base *client = m_client;
-        m_client = NULL;
 
         if(m_connection_timer)
         {
             m_connection_timer->cancel();
             m_connection_timer.reset();
         }
-        m_connected = false;
-		{
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-			while (!m_packet_queue.empty()) {
-				m_packet_queue.pop();
-			}
-		}
+        decltype(m_acks) expired;
+        {
+            std::lock_guard<std::mutex> guard(m_packet_mutex);
+            m_client = nullptr;
+            m_connected = false;
+            while (!m_packet_queue.empty()) m_packet_queue.pop();
+        }
+        {
+            std::lock_guard<std::mutex> guard(m_event_mutex);
+            expired.swap(m_acks);
+        }
         client->on_socket_closed(m_nsp);
         client->remove_socket(m_nsp);
     }
     
     void socket::impl::on_open()
     {
-        if(m_rejected)
+        // A namespace created just after OPEN may already have sent CONNECT.
+        if(m_rejected || m_connected || m_connection_timer)
         {
             return;
         }
@@ -448,12 +473,14 @@ namespace sio
     void socket::impl::on_disconnect()
     {
         NULL_GUARD(m_client);
-        if(m_connected)
+        decltype(m_acks) expired;
         {
-            m_connected = false;
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-            while (!m_packet_queue.empty()) {
-                m_packet_queue.pop();
+            std::lock_guard<std::mutex> guard(m_packet_mutex);
+            if (m_connected.exchange(false))
+            {
+                // The server cannot ACK events from the lost session.
+                std::lock_guard<std::mutex> events(m_event_mutex);
+                expired.swap(m_acks);
             }
         }
 
@@ -517,23 +544,7 @@ namespace sio
             case packet::type_binary_event:
             {
                 LOG("Received Message type (Event)"<<std::endl);
-                const message::ptr ptr = p.get_message();
-                // Null when the packet carries no JSON (e.g. "42") or a number outside int64
-                if(ptr && ptr->get_flag() == message::flag_array)
-                {
-                    const array_message* array_ptr = static_cast<const array_message*>(ptr.get());
-                    if(array_ptr->get_vector().size() >= 1&&array_ptr->get_vector()[0]&&array_ptr->get_vector()[0]->get_flag() == message::flag_string)
-                    {
-                        const string_message* name_ptr = static_cast<const string_message*>(array_ptr->get_vector()[0].get());
-                        message::list mlist;
-                        for(size_t i = 1;i<array_ptr->get_vector().size();++i)
-                        {
-                            mlist.push(array_ptr->get_vector()[i]);
-                        }
-                        this->on_socketio_event(p.get_nsp(), p.get_pack_id(),name_ptr->get_string(), std::move(mlist));
-                    }
-                }
-
+                on_socketio_event(p);
                 break;
             }
                 // Ack
@@ -577,18 +588,44 @@ namespace sio
         }
     }
     
-    void socket::impl::on_socketio_event(const std::string& nsp,int msgId,const std::string& name, message::list && message)
+    void socket::impl::on_socketio_event(const packet& p)
     {
-        bool needAck = msgId >= 0;
-        event ev = event_adapter::create_event(nsp,name, std::move(message),needAck);
-        event_listener func = this->get_bind_listener_locked(name);
-        if(func)func(ev);
-        if(needAck)
+        const auto& payload = p.get_message();
+        const auto& single = p.single_event_name();
+        if (!payload) return;
+        if (!single && (payload->get_flag() != message::flag_array || payload->get_vector().empty() ||
+            !payload->get_vector()[0] || payload->get_vector()[0]->get_flag() != message::flag_string))
+            return;
+
+        const auto& name = (single ? single : payload->get_vector()[0])->get_string();
+        // Pin the binding through reentrant off()/on() without copying the
+        // captured Unreal delegates or holding the mutex during user code.
+        auto listener = get_bind_listener_locked(name);
+        const int id = p.get_pack_id();
+        if (listener && listener->full)
         {
-            this->ack(msgId, name, ev.get_ack_message());
+            auto args = single ? message::list(payload) :
+                message::list(std::vector<message::ptr>(payload->get_vector().begin() + 1,
+                                                        payload->get_vector().end()));
+            auto ev = event_adapter::create_event(p.get_nsp(), name, std::move(args), id >= 0);
+            listener->full(ev);
+            if (id >= 0) ack(id, name, ev.get_ack_message());
+            return;
         }
+
+        // The auxiliary API exposes only the first argument. Keep the empty
+        // ACK behavior even when no listener is registered.
+        message::list response;
+        if (listener && listener->first)
+        {
+            const message::ptr empty;
+            const auto& first = single ? payload :
+                (payload->get_vector().size() > 1 ? payload->get_vector()[1] : empty);
+            listener->first(name, first, id >= 0, response);
+        }
+        if (id >= 0) ack(id, name, response);
     }
-    
+
     void socket::impl::ack(int msgId, const string &, const message::list &ack_message)
     {
         packet p(m_nsp, ack_message.to_array_message(),msgId,true);
@@ -603,7 +640,7 @@ namespace sio
             auto it = m_acks.find(msgId);
             if(it!=m_acks.end())
             {
-                l = it->second;
+                l = std::move(it->second);
                 m_acks.erase(it);
             }
         }
@@ -631,33 +668,33 @@ namespace sio
         this->on_close();
     }
     
-    void socket::impl::send_packet(sio::packet &p)
+    void socket::impl::send_packet(sio::packet& p)
     {
-        NULL_GUARD(m_client);
-        if(m_connected)
-        {
-            while (true) {
-				m_packet_mutex.lock();
-				if(m_packet_queue.empty())
-				{
-					m_packet_mutex.unlock();
-					break;
-				}
-				sio::packet front_pack = std::move(m_packet_queue.front());
-                m_packet_queue.pop();
-				m_packet_mutex.unlock();
-				m_client->send(front_pack);
-            }
-            m_client->send(p);
-        }
-        else
-        {
-			std::lock_guard<std::mutex> guard(m_packet_mutex);
-            m_packet_queue.push(p);
-        }
+        std::lock_guard<std::mutex> guard(m_packet_mutex);
+        if (!m_client) return;
+        if (m_connected) m_client->send(p);
+        else m_packet_queue.push(std::move(p));
     }
-    
-    socket::event_listener socket::impl::get_bind_listener_locked(const string &event)
+
+    bool socket::impl::try_emit(const std::string& name, const message::list& messages, size_t max_bytes)
+    {
+        std::lock_guard<std::mutex> guard(m_packet_mutex);
+        if (!m_client || !m_connected || !max_bytes) return false;
+        packet p(m_nsp, messages.to_array_message(name));
+        return m_client->try_send(p, max_bytes);
+    }
+
+    socket::queue_stats socket::impl::get_queue_stats()
+    {
+        std::lock_guard<std::mutex> guard(m_packet_mutex);
+        queue_stats result = m_client ? m_client->queue_stats() : queue_stats{};
+        result.offline_events = m_packet_queue.size();
+        std::lock_guard<std::mutex> events(m_event_mutex);
+        result.pending_acks = m_acks.size();
+        return result;
+    }
+
+    socket::impl::binding_ptr socket::impl::get_bind_listener_locked(const string &event)
     {
         std::lock_guard<std::mutex> guard(m_event_mutex);
         auto it = m_event_binding.find(event);
@@ -665,7 +702,7 @@ namespace sio
         {
             return it->second;
         }
-        return socket::event_listener();
+        return {};
     }
     
     socket::socket(client_impl_base* client,std::string const& nsp,message::ptr const& auth):
@@ -721,6 +758,16 @@ namespace sio
     void socket::set_auth(const sio::message::ptr& auth)
     {
         m_impl->set_auth(auth);
+    }
+
+    socket::queue_stats socket::get_queue_stats() const
+    {
+        return m_impl->get_queue_stats();
+    }
+
+    bool socket::try_emit(const std::string& name, const message::list& messages, size_t max_bytes)
+    {
+        return m_impl->try_emit(name, messages, max_bytes);
     }
 
     void socket::emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack)

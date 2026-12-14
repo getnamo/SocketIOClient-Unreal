@@ -9,7 +9,7 @@ namespace sio
 {
     class event_adapter;
     
-    class event
+    class SOCKETIOLIB_API event
     {
     public:
         const std::string& get_nsp() const;
@@ -78,6 +78,20 @@ namespace sio
         void off_error();
         
         void set_auth(const sio::message::ptr& auth);
+
+        struct queue_stats
+        {
+            size_t queued_bytes = 0;   // encoded, waiting for the network thread (all namespaces)
+            size_t writing_bytes = 0;  // handed to WebSocket++, awaiting local write completion
+            size_t queued_events = 0;
+            unsigned long long oldest_ms = 0;
+            size_t offline_events = 0; // unencoded, this namespace
+            size_t pending_acks = 0;
+        };
+
+        queue_stats get_queue_stats() const;
+        // Opt-in admission control for replaceable updates. No offline buffering or implicit retries.
+        bool try_emit(const std::string& name, const message::list& messages, size_t max_queued_bytes);
 
         void emit(std::string const& name, message::list const& msglist = nullptr, std::function<void (message::list const&)> const& ack = nullptr);
         

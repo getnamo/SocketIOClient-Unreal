@@ -87,7 +87,10 @@ bool FWebSocketLibEchoTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("Text %d round trips (incl. UTF-8)"), Index), ReceivedTexts[Index], Texts[Index]);
 	}
 
-	const TArray<TArray<uint8>> Binaries = { MakeBytes(1024, 1), MakeBytes(10 * 1024 * 1024, 2), TArray<uint8>() };
+	TArray<TArray<uint8>> Binaries = { MakeBytes(1024, 1), MakeBytes(10 * 1024 * 1024, 2), TArray<uint8>() };
+	// Exercise every word tail and both extended WebSocket length boundaries.
+	for (int32 Size = 1; Size <= 33; ++Size) Binaries.Add(MakeBytes(Size, Size));
+	for (int32 Size : {125, 126, 127, 65535, 65536, 65537}) Binaries.Add(MakeBytes(Size, Size));
 	for (const TArray<uint8>& Bytes : Binaries)
 	{
 		TestTrue(TEXT("Binary queued"), Connection.Client.SendBinary(Bytes));

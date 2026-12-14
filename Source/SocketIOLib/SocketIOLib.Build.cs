@@ -30,6 +30,7 @@ namespace UnrealBuildTool.Rules
 					new string[] {
 						Path.Combine(ModuleDirectory, "Private"),
 						Path.Combine(ModuleDirectory, "Private/internal"),
+						Path.Combine(ThirdPartyPath, "WebSocketPPCompat"),
 						Path.Combine(ThirdPartyPath, "websocketpp"),
 						Path.Combine(ThirdPartyPath, "asio/asio/include"),
 						Path.Combine(ThirdPartyPath, "rapidjson/include"),

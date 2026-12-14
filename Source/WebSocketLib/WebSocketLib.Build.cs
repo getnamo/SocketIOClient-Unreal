@@ -20,6 +20,7 @@ public class WebSocketLib : ModuleRules
 
 		PrivateIncludePaths.AddRange(
 			new string[] {
+				Path.Combine(ThirdPartyPath, "WebSocketPPCompat"),
 				Path.Combine(ThirdPartyPath, "websocketpp"),
 				Path.Combine(ThirdPartyPath, "asio/asio/include"),
 			}

@@ -27,6 +27,7 @@
 
 THIRD_PARTY_INCLUDES_START
 #define UI UI_ST
+#include "SIOFrameMask.h"
 #include <websocketpp/server.hpp>
 #include <websocketpp/config/asio.hpp>
 #include <websocketpp/config/asio_no_tls.hpp>

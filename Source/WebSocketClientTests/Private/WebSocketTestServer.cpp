@@ -157,6 +157,19 @@ namespace WebSocketTestServer
 
 			Endpoint.set_reuse_addr(true);
 			Endpoint.set_validate_handler([this](websocketpp::connection_hdl Hdl) { return Validate(Hdl); });
+			Endpoint.set_open_handler([this](websocketpp::connection_hdl Hdl)
+			{
+				websocketpp::lib::error_code Error;
+				auto Connection = Endpoint.get_con_from_hdl(Hdl, Error);
+				if (!Connection) return;
+				const auto& Path = Connection->get_resource();
+				if (Path.rfind("/bad-handshake/", 0) == 0)
+					Endpoint.send(Hdl, "0{}", websocketpp::frame::opcode::text, Error);
+				else if (Path.rfind("/bindings/", 0) == 0)
+					Endpoint.send(Hdl, "0{\"sid\":\"engine\"}", websocketpp::frame::opcode::text, Error);
+				else if (Path.rfind("/silent/", 0) == 0)
+					Endpoint.send(Hdl, "0{\"sid\":\"engine\",\"pingInterval\":100,\"pingTimeout\":100}", websocketpp::frame::opcode::text, Error);
+			});
 			Endpoint.set_message_handler([this](websocketpp::connection_hdl Hdl, FMessagePtr Message) { HandleMessage(Hdl, Message); });
 			if constexpr (bIsTls)
 			{
@@ -231,24 +244,44 @@ namespace WebSocketTestServer
 			if (Message->get_opcode() == websocketpp::frame::opcode::text)
 			{
 				// Socket.IO tests use dedicated paths. Reply to the client's namespace
-				// CONNECT with a handshake and an immediate event on that namespace.
+				// CONNECT with a namespace acceptance and an immediate event on that namespace.
 				if (Payload.rfind("40", 0) == 0)
 				{
 					const std::string& Path = Connection->get_resource();
-					if (Path.rfind("/bad-handshake/", 0) == 0)
+					if (Path.rfind("/silent/", 0) == 0)
 					{
-						Endpoint.send(Hdl, "0{}", websocketpp::frame::opcode::text, Error);
+						Endpoint.send(Hdl, "40{\"sid\":\"socket\"}", websocketpp::frame::opcode::text, Error);
 						return;
 					}
 					if (Path.rfind("/bindings/", 0) == 0)
 					{
 						const std::string Prefix = Payload.rfind("40/room,", 0) == 0 ? "/room," : "";
-						if (Prefix.empty())
-						{
-							Endpoint.send(Hdl, "0{\"sid\":\"engine\"}", websocketpp::frame::opcode::text, Error);
-						}
 						Endpoint.send(Hdl, "40" + Prefix + "{\"sid\":\"socket\"}", websocketpp::frame::opcode::text, Error);
 						Endpoint.send(Hdl, "42" + Prefix + "[\"ready\",true]", websocketpp::frame::opcode::text, Error);
+						return;
+					}
+				}
+				if (Connection->get_resource().rfind("/bindings/", 0) == 0)
+				{
+					if (Payload == "3") return;
+					if (Payload.rfind("45", 0) == 0)
+					{
+						// Block only this dedicated server thread before it can read the
+						// bulk attachment. Resume by returning to the normal echo loop.
+						if (Payload.find("[\"bulk\",") != std::string::npos)
+							FPlatformProcess::Sleep(0.8f);
+						const auto Ask = Payload.find("[\"ask\",");
+						if (Payload.rfind("451-", 0) == 0 && Ask != std::string::npos)
+						{
+							const std::string Id = Payload.substr(4, Ask - 4);
+							// The malformed ACK must not consume the subsequent binary reply.
+							Endpoint.send(Hdl, "43" + Id, websocketpp::frame::opcode::text, Error);
+							Endpoint.send(Hdl, "461-" + Id + "[{\"_placeholder\":true,\"num\":0}]", websocketpp::frame::opcode::text, Error);
+							return;
+						}
+						Endpoint.send(Hdl, Payload, websocketpp::frame::opcode::text, Error);
+						// Engine.IO controls can interrupt a multi-frame Socket.IO packet.
+						Endpoint.send(Hdl, "2", websocketpp::frame::opcode::text, Error);
 						return;
 					}
 				}
