@@ -4,6 +4,7 @@
 #pragma once
 
 #include "sio_client.h"
+#include "SIOBinaryBatch.h"
 #include "SIOJsonObject.h"
 #include "SIOJsonValue.h"
 #include "SIOJConvert.h"
@@ -358,6 +359,17 @@ public:
 		uint8* Data,
 		int32 DataLength,
 		const FString& Namespace = TEXT("/"));
+
+	/** Submit one batch immediately using ordinary offline queuing. False means
+	 *  invalid size or count. True does not imply delivery. No per-record ACK. */
+	bool EmitBinaryBatch(const FString& EventName, FSIOBinaryBatch::FRecords Records,
+		const FString& Namespace = TEXT("/"));
+
+	/** Bind a dedicated batch event. Ignores invalid batches. Borrowed record
+	 *  views are valid only during the callback. Uses OnRawEvent binding rules. */
+	void OnBinaryBatch(const FString& EventName,
+		TFunction<void(const FString&, FSIOBinaryBatch::FRecords)> CallbackFunction,
+		const FString& Namespace = TEXT("/"), ESIOThreadOverrideOption CallbackThread = USE_DEFAULT);
 
 
 	/**

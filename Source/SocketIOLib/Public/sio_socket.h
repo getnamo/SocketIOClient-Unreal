@@ -93,6 +93,10 @@ namespace sio
         // Opt-in admission control for replaceable updates. No offline buffering or implicit retries.
         bool try_emit(const std::string& name, const message::list& messages, size_t max_queued_bytes);
 
+        // Transfer one owned binary attachment without an ACK. Offline sends
+        // retain the same FIFO semantics as emit().
+        void emit_binary(const std::string& name, std::string&& bytes);
+
         void emit(std::string const& name, message::list const& msglist = nullptr, std::function<void (message::list const&)> const& ack = nullptr);
         
         std::string const& get_namespace() const;

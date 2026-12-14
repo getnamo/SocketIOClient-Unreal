@@ -4,6 +4,29 @@
 #include "CULambdaRunnable.h"
 #include "Engine/Engine.h"
 
+bool USocketIOFunctionLibrary::PackBinaryBatch(const TArray<FSIOBinaryRecord>& Records, TArray<uint8>& Payload)
+{
+	Payload.Reset();
+	if (Records.Num() > FSIOBinaryBatch::MaxRecords) return false;
+	TArray<TConstArrayView<uint8>, TInlineAllocator<32>> Views;
+	for (const auto& Record : Records) Views.Emplace(Record.Bytes);
+	std::string Bytes;
+	if (!FSIOBinaryBatch::Encode(Views, Bytes)) return false;
+	Payload.Append(reinterpret_cast<const uint8*>(Bytes.data()), static_cast<int32>(Bytes.size()));
+	return true;
+}
+
+bool USocketIOFunctionLibrary::UnpackBinaryBatch(const TArray<uint8>& Payload, TArray<FSIOBinaryRecord>& Records)
+{
+	Records.Reset();
+	return FSIOBinaryBatch::Decode(Payload, [&](FSIOBinaryBatch::FRecords Views)
+	{
+		Records.Reserve(Views.Num());
+		for (auto View : Views)
+			Records.AddDefaulted_GetRef().Bytes.Append(View.GetData(), View.Num());
+	});
+}
+
 USocketIOClientComponent* USocketIOFunctionLibrary::ConstructSocketIOComponent(UObject* WorldContextObject)
 {
 	USocketIOClientComponent* SpawnedComponent = NewObject<USocketIOClientComponent>(WorldContextObject, TEXT("SocketIOClientComponent"));

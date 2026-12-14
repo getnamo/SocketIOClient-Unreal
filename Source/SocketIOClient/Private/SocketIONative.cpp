@@ -387,9 +387,16 @@ void FSocketIONative::Emit(const FString& EventName, bool BooleanMessage, TFunct
 
 void FSocketIONative::Emit(const FString& EventName, const TArray<uint8>& BinaryMessage, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
-	auto Bytes = std::make_shared<std::string>();
-	if (BinaryMessage.Num()) Bytes->assign(reinterpret_cast<const char*>(BinaryMessage.GetData()), BinaryMessage.Num());
-	EmitMessage(EventName, sio::binary_message::create(Bytes), MoveTemp(CallbackFunction), Namespace);
+	std::string Bytes;
+	if (BinaryMessage.Num()) Bytes.assign(reinterpret_cast<const char*>(BinaryMessage.GetData()), BinaryMessage.Num());
+	if (!CallbackFunction)
+	{
+		PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->emit_binary(
+			USIOMessageConvert::StdString(EventName), std::move(Bytes));
+		return;
+	}
+	EmitMessage(EventName, sio::binary_message::create(std::make_shared<std::string>(std::move(Bytes))),
+		MoveTemp(CallbackFunction), Namespace);
 }
 
 void FSocketIONative::Emit(const FString& EventName, const TArray<TSharedPtr<FJsonValue>>& ArrayMessage, TFunction< void(const TArray<TSharedPtr<FJsonValue>>&)> CallbackFunction /*= nullptr*/, const FString& Namespace /*= FString(TEXT("/"))*/)
@@ -471,12 +478,42 @@ sio::socket::queue_stats FSocketIONative::GetQueueStats(const FString& Namespace
 	return Socket ? Socket->get_queue_stats() : sio::socket::queue_stats{};
 }
 
+bool FSocketIONative::EmitBinaryBatch(const FString& EventName, FSIOBinaryBatch::FRecords Records,
+	const FString& Namespace)
+{
+	std::string Bytes;
+	if (!FSIOBinaryBatch::Encode(Records, Bytes)) return false;
+	PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->emit_binary(
+		USIOMessageConvert::StdString(EventName), std::move(Bytes));
+	return true;
+}
+
+void FSocketIONative::OnBinaryBatch(const FString& EventName,
+	TFunction<void(const FString&, FSIOBinaryBatch::FRecords)> CallbackFunction,
+	const FString& Namespace, ESIOThreadOverrideOption CallbackThread)
+{
+	if (!CallbackFunction)
+	{
+		OnRawEvent(EventName, nullptr, Namespace, CallbackThread);
+		return;
+	}
+	OnRawEvent(EventName, [Callback = MoveTemp(CallbackFunction)](const FString& Name, const sio::message::ptr& Value)
+	{
+		if (!Value || Value->get_flag() != sio::message::flag_binary || !Value->get_binary()) return;
+		const auto& Bytes = *Value->get_binary();
+		if (Bytes.size() > FSIOBinaryBatch::MaxBytes) return;
+		FSIOBinaryBatch::Decode({reinterpret_cast<const uint8*>(Bytes.data()), static_cast<int32>(Bytes.size())},
+			[&](FSIOBinaryBatch::FRecords Records) { Callback(Name, Records); });
+	}, Namespace, CallbackThread);
+}
+
 void FSocketIONative::EmitRawBinary(const FString& EventName, uint8* Data, int32 DataLength, const FString& Namespace /*= FString(TEXT("/"))*/)
 {
 	if (DataLength < 0 || (!Data && DataLength)) return;
-	auto Bytes = std::make_shared<std::string>();
-	if (DataLength) Bytes->assign(reinterpret_cast<const char*>(Data), DataLength);
-	PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->emit(USIOMessageConvert::StdString(EventName), Bytes);
+	std::string Bytes;
+	if (DataLength) Bytes.assign(reinterpret_cast<const char*>(Data), DataLength);
+	PrivateClient->socket_shared(USIOMessageConvert::StdString(Namespace))->emit_binary(
+		USIOMessageConvert::StdString(EventName), std::move(Bytes));
 }
 
 void FSocketIONative::OnEvent(const FString& EventName, 

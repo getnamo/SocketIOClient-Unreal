@@ -12,6 +12,8 @@ The transport uses [WebSocket++ 0.8.2](https://github.com/zaphoyd/websocketpp/re
 
 Need plain websockets instead of socket.io? See [Plain WebSocket Client](#plain-websocket-client).
 
+Sending many small binary updates per tick? See [binary batching in C++, Blueprint and Node.js](#opt-in-binary-batches) and [when to batch video data](#video-and-other-large-streams).
+
 [Unreal Forum Thread](https://forums.unrealengine.com/showthread.php?110680-Plugin-Socket-io-Client)
 
 [Discord Server](https://discord.gg/qfJUyxaW4s)
@@ -174,6 +176,8 @@ Socket.IO spec supports raw binary data types and these should be capable of bei
 ![IMG](http://i.imgur.com/PqxEJqI.png)
 
 Since v1.2.6 binaries (byte arrays) are fully supported inside structs as well.
+
+To send several byte arrays in one event, see [Pack Binary Batch and Unpack Binary Batch](#blueprint-example).
 
 #### Binary to base64 string fallback (since v1.2.6)
 
@@ -778,7 +782,7 @@ void USIOTestGameInstance::Init()
 
 	Socket= ISocketIOClientModule::Get().NewValidNativePointer();
 	
-	Socket->Connect("http://localhost:3000", nullptr, nullptr);
+	Socket->Connect(TEXT("http://127.0.0.1:3000"));
 
 	Socket->OnEvent(TEXT("MyEvent"), [this](const FString& Event, const TSharedPtr<FJsonValue>& Message)
 		{
@@ -817,9 +821,112 @@ For an existing namespace, `queued_bytes`, `queued_events` and `oldest_ms` measu
 
 Use `OnRawEvent` with `get_binary()` for shared immutable binary storage. Retain the returned shared pointer for as long as you need the bytes. Treat shared outgoing buffers as immutable after handing them to `EmitRaw`. The TArray overloads keep their owning behavior. Game-thread callbacks drain in FIFO order, up to 64 per task. More than one task may run per frame.
 
-For binary events, the network-thread `OnRawBinaryEvent` buffer is borrowed for the duration of the callback. Copy the bytes if you need them later. Each listener reuses up to 256 KiB of array capacity. Game-thread deliveries have independent storage. The WebSocket client read buffer is 64 KiB plus 512 bytes per connection. The transport can still receive larger frames across multiple reads.
+For binary events, the network-thread `OnRawBinaryEvent` buffer is borrowed for the duration of the callback. Copy the bytes if you need them later. Each listener reuses up to 256 KiB of array capacity. Game-thread deliveries have independent storage. The Socket.IO client read buffer is 258 KiB per connection. The standalone WebSocket client retains its 64 KiB plus 512 byte buffer. The transport can still receive larger frames across multiple reads.
 
 The transport waits for Engine.IO OPEN before reporting a connection. The handshake timeout is 20 seconds. After OPEN, the watchdog uses the server's ping interval plus timeout. Inbound binary reconstruction allows up to 10 attachments, 32,000,000 bytes including the header and 30 seconds from the header. Exceeding these bounds closes the transport. Split larger events at the application layer.
+
+### Opt-in binary batches
+
+Use a batch when several byte arrays are ready together and the receiver needs to know where each one ends. For example, you can send 16 player updates from one game tick in a single Socket.IO event. The receiver gets one callback with 16 records in the original order. This saves event and callback overhead. The bytes themselves are uncompressed.
+
+| Use case | What to send together | When to send |
+|---|---|---|
+| Multiplayer movement | One record per actor, including its ID and transform | At the end of the simulation tick |
+| Sensor telemetry | Readings from multiple devices, each with its sensor ID | When the current sample group is ready |
+| Camera preview | Frame metadata and the encoded image, or several encoded tiles from the same frame | As soon as that frame is ready |
+
+Use a dedicated event name that both ends agree to decode as a batch. Ordinary Socket.IO events keep their existing format. Use individual events for commands that need separate acknowledgements.
+
+#### Node.js echo server
+
+This example sends two sensor readings in one `readings` event. Each record contains two bytes, a sensor ID and a reading. The server prints both records and echoes the batch to the sender.
+
+Copy [binary-batch.cjs](Examples/binary-batch.cjs) into a new folder. Save the following as `server.cjs` beside it.
+
+~~~js
+const http = require('node:http');
+const { Server } = require('socket.io');
+const { decodeBinaryBatch } = require('./binary-batch.cjs');
+const server = http.createServer();
+const io = new Server(server);
+
+io.on('connection', socket => {
+    socket.on('readings', bytes => {
+        const records = decodeBinaryBatch(bytes);
+        if (!records || records.some(record => record.length !== 2)) return;
+
+        for (const [id, value] of records) {
+            console.log(`Sensor ${id} = ${value}`);
+        }
+        socket.emit('readings', bytes);
+    });
+});
+server.listen(3000, '127.0.0.1');
+~~~
+
+Run these commands in that folder and leave the server running.
+
+~~~sh
+npm install socket.io@4
+node server.cjs
+~~~
+
+The server can echo the original Buffer because the records are unchanged. If you modify the records, use `encodeBinaryBatch(records)` from the same module and check for a `null` result before emitting.
+
+#### C++ example
+
+Connect an [FSocketIONative client](#example-fsocketionative-custom-game-instance) to `http://127.0.0.1:3000`. With `SocketIONative.h` included, call this function once with your connected client, for example `SendTestReadings(*Socket)`. For repeated sends, register the listener once during setup and repeat only the send step.
+
+~~~cpp
+void SendTestReadings(FSocketIONative& Client)
+{
+    Client.OnBinaryBatch(TEXT("readings"), [](const FString&, FSIOBinaryBatch::FRecords Records)
+    {
+        for (auto Record : Records)
+        {
+            if (Record.Num() != 2) continue;
+            UE_LOG(LogTemp, Log, TEXT("Sensor %d = %d"), int32(Record[0]), int32(Record[1]));
+        }
+    }, TEXT("/"), USE_GAME_THREAD);
+
+    const TArray<uint8> First = {1, 42};
+    const TArray<uint8> Second = {2, 87};
+    TArray<TConstArrayView<uint8>> Records;
+    Records.Emplace(First);
+    Records.Emplace(Second);
+    if (!Client.EmitBinaryBatch(TEXT("readings"), Records))
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Invalid batch size or record count"));
+    }
+}
+~~~
+
+You should see `Sensor 1 = 42` followed by `Sensor 2 = 87` in both the server console and Unreal Output Log. The two-byte layout is specific to this example. The batch format supports records of different lengths.
+
+`EmitBinaryBatch` copies the records during the call. `OnBinaryBatch` receives borrowed views. Copy any bytes you need after the callback returns. Register the listener after choosing the TLS mode. It accepts the same namespace and thread options as `OnRawEvent`.
+
+#### Blueprint example
+
+Use the same server and connect your SocketIOClient component to `http://127.0.0.1:3000`.
+
+1. [Bind the event](#receive-to-function) `readings` to a function with an **SIOJsonValue** input. Pass the input through **As Binary** into **Unpack Binary Batch**.
+2. On success, use **For Each Loop** on the returned records. Break each **SIO Binary Record** to access its **Bytes** array. Blueprint receives owned arrays.
+3. To send, make two **SIO Binary Record** structs with **Bytes** set to `[1, 42]` and `[2, 87]`. Use **Make Array** to feed both structs into **Pack Binary Batch**.
+4. Branch on the return value. On success, pass **Payload** through **Construct Json Binary Value** into **Emit** with event name `readings`. The listener should receive the two original arrays in order.
+
+#### Video and other large streams
+
+For a camera preview with one JPEG per frame, send the JPEG directly with `Client.Emit(TEXT("frame"), JpegBytes)`. Wrapping a single image in a batch adds 12 bytes and an extra packing step. Waiting for a second frame at 30 fps adds about 33 ms of latency to the first frame.
+
+Batching helps when one frame already has multiple parts. For example, send a `cameraFrame` event with a frame ID and timestamp in the first record and encoded tiles in the remaining records. Agree on the metadata layout and tile order with the receiver. Flush once per frame. The example server above only accepts two-byte sensor records, so give `cameraFrame` its own handler.
+
+For live previews, keep the newest independently decodable frame when the sender falls behind. To bound the local queue, use [TryEmit](#high-rate-events-in-c). For a batch, pack once with `FSIOBinaryBatch::Encode` and pass the resulting bytes as a binary JSON value to `TryEmit`.
+
+#### Limits and wire format
+
+- Each call submits one event with one binary argument. There is no timer or automatic splitting. A successful return means the payload was accepted for sending. The normal offline queue applies and delivery is unconfirmed.
+- A batch holds **1 to 1,024 records** and **at most 1,000,000 bytes** including headers. Its size is `8 + 4 × record count + total record bytes`. Respect any smaller server limit. For larger streams, split the data into separate events and include the frame ID, part index and part count for reassembly.
+- The payload starts with the ASCII bytes `SIB1` and a little-endian uint32 record count. Each record starts with a little-endian uint32 byte length followed by its bytes. Empty records are valid. Invalid counts, truncated records and trailing data reject the whole batch before the callback runs.
 
 ## Alternative Raw C++ Complex message using sio::message
 

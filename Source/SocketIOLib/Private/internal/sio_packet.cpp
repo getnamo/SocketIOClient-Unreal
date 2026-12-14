@@ -38,8 +38,14 @@ namespace sio
 {
     using namespace rapidjsonsocketio;
     using namespace std;
+    // Give small packets a local scratch area. Larger documents automatically
+    // spill to RapidJSON's allocator and release that storage after conversion.
+    using scratch_pool = MemoryPoolAllocator<>;
+    using scratch_buffer = GenericStringBuffer<UTF8<>, scratch_pool>;
+    using packet_writer = Writer<scratch_buffer, UTF8<>, UTF8<>, scratch_pool>;
+
     // Write the tree once. Binary placeholders refer to separate WebSocket messages.
-    static void write_message(const message::ptr& msg, Writer<StringBuffer>& writer,
+    static void write_message(const message::ptr& msg, packet_writer& writer,
                               vector<shared_ptr<const string>>& buffers)
     {
         if (!msg) { writer.Null(); return; }
@@ -120,8 +126,8 @@ namespace sio
         else if (value.IsObject())
         {
             //binary placeholder
-            auto mem_it = value.FindMember(kBIN_PLACE_HOLDER);
-            if (!buffers.empty() && mem_it != value.MemberEnd() && mem_it->value.IsBool() && mem_it->value.GetBool()) {
+            auto mem_it = buffers.empty() ? value.MemberEnd() : value.FindMember(kBIN_PLACE_HOLDER);
+            if (mem_it != value.MemberEnd() && mem_it->value.IsBool() && mem_it->value.GetBool()) {
 
                 if (!value.HasMember("num") || !value["num"].IsInt()) return nullptr;
                 int num = value["num"].GetInt();
@@ -243,7 +249,7 @@ namespace sio
         return start != pos;
     }
 
-    bool packet::parse(const string& text, const binary_shape& last)
+    bool packet::parse(string& text, const binary_shape& last)
     {
         if (text.empty() || text[0] < '0' || text[0] > '6') return false;
         _frame = static_cast<frame_type>(text[0] - '0');
@@ -288,21 +294,71 @@ namespace sio
                 _binary_json.assign(text, pos, string::npos);
             return true;
         }
-        Document doc;
-        doc.Parse<0>(text.data() + pos, text.size() - pos);
+        // The frame is ours to consume. In-situ decoding unescapes strings
+        // in the frame, then from_json copies values into owning messages.
+        // Binary headers above stay byte-exact for attachment matching.
+        if (text.find('\0', pos) != string::npos) return false;
+        alignas(16) unsigned char storage[2048];
+        scratch_pool pool(storage, sizeof(storage));
+        // Keep the parser stack separate so that growing a large array
+        // can release the previous stack block while the DOM is still live.
+        CrtAllocator stack;
+        Document doc(&pool, 256, &stack);
+        doc.ParseInsitu<0>(text.data() + pos);
         if (doc.HasParseError()) return false;
-        _message = from_json(doc, {});
+        if (_type == type_event && doc.IsArray() && doc.Size() == 2 && doc[0].IsString())
+        {
+            _single_event_name = from_json(doc[0], {});
+            _message = from_json(doc[1], {});
+        }
+        else _message = from_json(doc, {});
         return _message != nullptr;
     }
 
-    bool packet::accept(string& payload_ptr, vector<shared_ptr<const string> >& buffers)
+    static void append_header(string& out, int type, const string& nsp, int id,
+                              size_t count, const scratch_buffer& json)
     {
-        payload_ptr.push_back(static_cast<char>('0' + _frame));
+        out.reserve(out.size() + json.GetSize() + nsp.size() + 16);
+        out.push_back(static_cast<char>('0' + type));
+        if (count)
+        {
+            out += std::to_string(count);
+            out.push_back('-');
+        }
+        if (!nsp.empty() && nsp != "/")
+        {
+            out += nsp;
+            out.push_back(',');
+        }
+        if (id >= 0) out += std::to_string(id);
+        if (json.GetSize()) out.append(json.GetString(), json.GetSize());
+    }
+
+    void packet::encode_event(const string& nsp, const string& name, const message::list& args,
+                              int id, string& header, vector<shared_ptr<const string>>& buffers)
+    {
+        alignas(16) unsigned char storage[1024];
+        scratch_pool pool(storage, sizeof(storage), 1024);
+        scratch_buffer json(&pool);
+        packet_writer writer(json, &pool, 8);
+        writer.StartArray();
+        writer.String(name.data(), static_cast<SizeType>(name.size()));
+        for (size_t i = 0; i < args.size(); ++i) write_message(args[i], writer, buffers);
+        writer.EndArray();
+        header.push_back('0' + frame_message);
+        append_header(header, buffers.empty() ? type_event : type_binary_event, nsp, id, buffers.size(), json);
+    }
+
+    bool packet::accept(string& out, vector<shared_ptr<const string>>& buffers)
+    {
+        out.push_back(static_cast<char>('0' + _frame));
         if (_frame != frame_message) return false;
-        StringBuffer buffer;
+        alignas(16) unsigned char storage[1024];
+        scratch_pool pool(storage, sizeof(storage), 1024);
+        scratch_buffer json(&pool);
         if (_message)
         {
-            Writer<StringBuffer> writer(buffer);
+            packet_writer writer(json, &pool, 8);
             write_message(_message, writer, buffers);
         }
         _type &= ~type_undetermined;
@@ -311,21 +367,7 @@ namespace sio
             if (_type == type_event) _type = type_binary_event;
             else if (_type == type_ack) _type = type_binary_ack;
         }
-
-        payload_ptr.reserve(buffer.GetSize() + _nsp.size() + 16);
-        payload_ptr.push_back(static_cast<char>('0' + _type));
-        if (!buffers.empty())
-        {
-            payload_ptr += std::to_string(buffers.size());
-            payload_ptr.push_back('-');
-        }
-        if (!_nsp.empty() && _nsp != "/")
-        {
-            payload_ptr += _nsp;
-            payload_ptr.push_back(',');
-        }
-        if (_pack_id >= 0) payload_ptr += std::to_string(_pack_id);
-        if (_message) payload_ptr.append(buffer.GetString(), buffer.GetSize());
+        append_header(out, _type, _nsp, _pack_id, buffers.size(), json);
         return !buffers.empty();
     }
 
@@ -396,6 +438,7 @@ namespace sio
         // An ACK carrying [] is valid and still reaches the socket.
         if (incoming.get_frame() == packet::frame_message &&
             (incoming.get_type() == packet::type_ack || incoming.get_type() == packet::type_event) &&
+            !incoming.single_event_name() &&
             (!incoming.get_message() || incoming.get_message()->get_flag() != message::flag_array))
             return true;
         // Engine.IO controls (especially PING) may arrive between attachments.

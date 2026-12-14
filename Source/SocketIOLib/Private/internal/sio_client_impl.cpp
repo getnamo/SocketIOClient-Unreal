@@ -269,13 +269,32 @@ namespace sio
     }
 
     template<typename client_type>
-    bool client_impl<client_type>::try_send(packet& p, size_t max_bytes)
+    void client_impl<client_type>::send(packet& p)
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_EncodeAndQueue);
         // Snapshot mutable application messages before returning to the caller.
         outgoing_packet item;
         p.accept(item.header, item.attachments);
+        enqueue(std::move(item), SIZE_MAX);
+    }
+
+    template<typename client_type>
+    bool client_impl<client_type>::send_event(const string& nsp, const string& name,
+                                              const message::list& args, int id, size_t max_bytes)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_EncodeAndQueue);
+        outgoing_packet item;
+        packet::encode_event(nsp, name, args, id, item.header, item.attachments);
         return enqueue(std::move(item), max_bytes);
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::send_binary(const string& header, string&& bytes)
+    {
+        outgoing_packet item;
+        item.header = header;
+        item.owned_binary.emplace(std::move(bytes));
+        enqueue(std::move(item), SIZE_MAX);
     }
 
     template<typename client_type>
@@ -290,7 +309,7 @@ namespace sio
     template<typename client_type>
     bool client_impl<client_type>::enqueue(outgoing_packet&& item, size_t max_bytes)
     {
-        item.bytes = item.header.size();
+        item.bytes = item.header.size() + (item.owned_binary ? item.owned_binary->size() : 0);
         for (const auto& data : item.attachments) item.bytes += data->size();
 
         {
@@ -466,10 +485,29 @@ namespace sio
 
         // A header and its attachments are one queue item. Never interleave
         // producers, and yield between bounded bursts for reads and heartbeats.
-        size_t bytes = 0;
-        for (unsigned count = 0; count < 64 && bytes < 256 * 1024; ++count)
+        constexpr int32 BurstEvents = 64;
+        constexpr size_t BurstBytes = 256 * 1024;
+        constexpr size_t MaxPreparedBytes = 8 * BurstBytes;
+        // WebSocket++ 0.8.2 prepares a separate masked frame synchronously.
+        // Reuse only its unprepared input for this burst, never an in-flight frame.
+        auto input = connection->get_message(frame::opcode::text, 0);
+        input->set_compressed(true);
+        auto send_owned = [&](frame::opcode::value opcode, string& payload)
         {
-            outgoing_packet item;
+            input->set_opcode(opcode);
+            input->get_raw_payload().swap(payload);
+            auto result = connection->send_data(*connection, input);
+            // A subsequent swap would leave this allocation in the next
+            // queue item's header until the whole burst is destroyed.
+            if (input->get_payload().capacity() > 16 * 1024)
+                string().swap(input->get_raw_payload());
+            return result;
+        };
+        TArray<outgoing_packet, TInlineAllocator<BurstEvents>> batch;
+        size_t bytes = 0;
+        while (batch.Num() < BurstEvents && bytes < BurstBytes)
+        {
+            const int32 start = batch.Num();
             {
                 lock_guard<mutex> guard(m_outgoing_mutex);
                 if (m_outgoing.empty())
@@ -477,30 +515,48 @@ namespace sio
                     m_drain_scheduled = false;
                     return;
                 }
-                item = std::move(m_outgoing.front());
-                m_outgoing.pop_front();
-                m_queued_bytes -= item.bytes;
-                // Transfer credit without an admission gap between the two queues.
-                m_writing->fetch_add(item.bytes, std::memory_order_relaxed);
-                connection->account_event(m_writing, item.bytes);
+                const size_t writing = m_writing->load(std::memory_order_relaxed);
+                if (writing >= MaxPreparedBytes)
+                {
+                    connection->resume_after_write([this, session = m_writing]
+                    {
+                        if (session == m_writing && opened()) drain_outgoing();
+                    });
+                    return;
+                }
+                // Transfer ready events and their admission credit together.
+                // The event crossing either limit stays whole, even for a
+                // single large attachment. Never hold the lock while framing.
+                size_t taken = 0;
+                do
+                {
+                    taken += m_outgoing.front().bytes;
+                    batch.Add(std::move(m_outgoing.front()));
+                    m_outgoing.pop_front();
+                } while (!m_outgoing.empty() && batch.Num() < BurstEvents &&
+                         bytes + taken < BurstBytes && writing + taken < MaxPreparedBytes);
+                m_queued_bytes -= taken;
+                m_writing->fetch_add(taken, std::memory_order_relaxed);
+                connection->account_event(m_writing, taken);
+                bytes += taken;
             }
-            if (!opened()) return discard_outgoing();
-            bytes += item.bytes;
-            // Transfer ownership of the encoded header. Attachment pointers may be
-            // shared with the application, so they must remain immutable.
-            auto header = connection->get_message(frame::opcode::text, 0);
-            header->get_raw_payload().swap(item.header);
-            header->set_compressed(true);
-            ec = connection->send_data(*connection, header);
-            for (const auto& attachment : item.attachments)
+            for (int32 i = start; i < batch.Num(); ++i)
             {
-                if (ec) break;
-                ec = connection->send_data(*connection, *attachment, frame::opcode::binary);
-            }
-            if (ec)
-            {
-                discard_outgoing();
-                return protocol_error("Failed to send Socket.IO packet");
+                if (!opened()) return discard_outgoing();
+                auto& item = batch[i];
+                ec = send_owned(frame::opcode::text, item.header);
+                if (!ec && item.owned_binary)
+                    ec = send_owned(frame::opcode::binary, *item.owned_binary);
+                for (const auto& attachment : item.attachments)
+                {
+                    if (ec) break;
+                    ec = connection->send_data(*connection, *attachment, frame::opcode::binary);
+                }
+                if (ec)
+                {
+                    discard_outgoing();
+                    return protocol_error("Failed to send Socket.IO packet");
+                }
             }
         }
         get_io_service().post([this] { drain_outgoing(); });

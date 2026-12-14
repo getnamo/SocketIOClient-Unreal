@@ -74,8 +74,12 @@ namespace sio
             string json;
             message::ptr name;
         };
-        bool parse(const string& payload, const binary_shape& last);
+        bool parse(string& payload, const binary_shape& last);
         void append_buffer(string&& payload, binary_shape& last);
+
+        // Encode connected events directly from the caller's arguments.
+        static void encode_event(const string& nsp, const string& name, const message::list& args,
+                                 int id, string& header, vector<shared_ptr<const string>>& buffers);
 
         bool accept(string& payload_ptr, vector<shared_ptr<const string> >& buffers); //return true if has binary buffers.
 

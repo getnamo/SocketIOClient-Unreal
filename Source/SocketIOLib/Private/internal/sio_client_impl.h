@@ -87,9 +87,70 @@ class ISslCertificateManager;
     {
         using namespace websocketpp;
 
-        typedef websocketpp::client<sio_transport::WriteConfig<client_config>> client_type_no_tls;
+        // All Socket.IO frame users run on one connection's I/O thread. The
+        // last reference returns storage only after the processor, write queue
+        // and asynchronous transport have finished with the frame.
+        template<class Message>
+        class frame_manager : public std::enable_shared_from_this<frame_manager<Message>>
+        {
+            static constexpr size_t MaxPayload = 2048;
+            static constexpr size_t MaxFrames = 128; // two frames per event in one drain burst
+            std::unique_ptr<Message> spare[MaxFrames];
+            size_t count = 0;
+
+        public:
+            using ptr = std::shared_ptr<frame_manager>;
+            using weak_ptr = std::weak_ptr<frame_manager>;
+            using frame_ptr = typename Message::ptr;
+
+            frame_ptr get_message(frame::opcode::value opcode = frame::opcode::text, size_t size = 0)
+            {
+                if (size > MaxPayload)
+                    return std::make_shared<Message>(this->shared_from_this(), opcode, size);
+
+                Message* msg;
+                if (count)
+                {
+                    msg = spare[--count].release();
+                    msg->set_opcode(opcode);
+                    msg->set_compressed(false);
+                    msg->set_prepared(false);
+                    msg->set_fin(true);
+                    msg->set_terminal(false);
+                }
+                else msg = new Message(this->shared_from_this(), opcode, size);
+                return frame_ptr(msg, [](Message* frame)
+                {
+                    if (!frame->recycle()) delete frame;
+                });
+            }
+
+            bool recycle(Message* msg)
+            {
+                // get_message() has no size hint for outgoing masked frames.
+                // Check actual capacity here, including after fragmentation.
+                if (count == MaxFrames || msg->get_payload().capacity() > MaxPayload) return false;
+                msg->get_raw_payload().clear();
+                msg->set_header({});
+                spare[count++].reset(msg);
+                return true;
+            }
+        };
+
+        template<class Config>
+        struct socket_config : sio_transport::WriteConfig<Config>
+        {
+            // Fit a 256 KiB attachment or four 64 KiB events in one read.
+            // Asio still completes as soon as any bytes arrive.
+            static constexpr size_t connection_read_buffer_size = 256 * 1024 + 2048;
+            using message_type = message_buffer::message<frame_manager>;
+            using con_msg_manager_type = frame_manager<message_type>;
+            using endpoint_msg_manager_type = message_buffer::alloc::endpoint_msg_manager<con_msg_manager_type>;
+        };
+
+        typedef websocketpp::client<socket_config<client_config>> client_type_no_tls;
 #if SIO_TLS
-        typedef websocketpp::client<sio_transport::WriteConfig<client_config_tls>> client_type_tls;
+        typedef websocketpp::client<socket_config<client_config_tls>> client_type_tls;
 #endif
 
         class client_impl_base {
@@ -138,7 +199,8 @@ class ISslCertificateManager;
 
             // used by sio::socket
             virtual void send(packet& p) = 0;
-            virtual bool try_send(packet& p, size_t max_bytes) = 0;
+            virtual bool send_event(const std::string& nsp, const std::string& name, const message::list& args, int id, size_t max_bytes) = 0;
+            virtual void send_binary(const std::string& header, std::string&& bytes) = 0;
             virtual void send_binary(const std::string& header, const std::shared_ptr<const std::string>& data) = 0;
             virtual sio::socket::queue_stats queue_stats() = 0;
             virtual void remove_socket(std::string const& nsp) {};
@@ -248,8 +310,9 @@ class ISslCertificateManager;
 #endif
 
     public:
-        void send(packet& p) override { try_send(p, SIZE_MAX); }
-        bool try_send(packet& p, size_t max_bytes) override;
+        void send(packet& p) override;
+        bool send_event(const std::string& nsp, const std::string& name, const message::list& args, int id, size_t max_bytes) override;
+        void send_binary(const std::string& header, std::string&& bytes) override;
         void send_binary(const std::string& header, const std::shared_ptr<const std::string>& data) override;
         sio::socket::queue_stats queue_stats() override;
 
@@ -282,6 +345,7 @@ class ISslCertificateManager;
         {
             std::string header;
             std::vector<std::shared_ptr<const std::string>> attachments;
+            std::optional<std::string> owned_binary;
             size_t bytes = 0;
             std::chrono::steady_clock::time_point queued;
         };

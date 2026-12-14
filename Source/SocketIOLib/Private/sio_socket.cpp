@@ -150,6 +150,7 @@ namespace sio
         queue_stats get_queue_stats();
         bool try_emit(const std::string& name, const message::list& messages, size_t max_bytes);
 
+        void emit_binary(const std::string& name, std::string&& bytes);
         void emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack);
         
         std::string const& get_namespace() const {return m_nsp;}
@@ -190,6 +191,7 @@ namespace sio
         void send_connect();
         
         void send_packet(packet& p);
+        const std::string& binary_header(const std::string& name);
         
 
         
@@ -317,28 +319,46 @@ namespace sio
         {
             pack_id = -1;
         }
-        // Only the attachment changes for an unacknowledged single-binary
-        // stream. Build the header with the normal encoder, including escaping.
         if (m_connected && !ack && msglist.size() == 1 && msglist[0] &&
             msglist[0]->get_flag() == message::flag_binary && msglist[0]->get_binary() &&
             name.size() <= 128 && m_nsp.size() <= 128)
         {
-            if (m_binary_header.empty() || m_binary_name != name)
-            {
-                packet first(m_nsp, msglist.to_array_message(name));
-                std::vector<std::shared_ptr<const std::string>> attachments;
-                m_binary_header.clear();
-                first.accept(m_binary_header, attachments);
-                m_binary_name = name;
-            }
-            m_client->send_binary(m_binary_header, msglist[0]->get_binary());
+            m_client->send_binary(binary_header(name), msglist[0]->get_binary());
             return;
         }
-        packet p(m_nsp, msglist.to_array_message(name), pack_id);
-        if (m_connected) m_client->send(p);
-        else m_packet_queue.push(std::move(p));
+        if (m_connected) m_client->send_event(m_nsp, name, msglist, pack_id, SIZE_MAX);
+        else m_packet_queue.emplace(m_nsp, msglist.to_array_message(name), pack_id);
     }
     
+    // m_packet_mutex protects the one-entry cache. Only the placeholder is
+    // encoded here. Never keep a reference to the application's attachment.
+    const std::string& socket::impl::binary_header(const std::string& name)
+    {
+        if (m_binary_header.empty() || m_binary_name != name)
+        {
+            std::vector<std::shared_ptr<const std::string>> unused;
+            m_binary_header.clear();
+            packet::encode_event(m_nsp, name, message::list(std::make_shared<std::string>()),
+                                 -1, m_binary_header, unused);
+            m_binary_name = name;
+        }
+        return m_binary_header;
+    }
+
+    void socket::impl::emit_binary(const std::string& name, std::string&& bytes)
+    {
+        std::lock_guard<std::mutex> guard(m_packet_mutex);
+        if (!m_client) return;
+        if (m_connected && name.size() <= 128 && m_nsp.size() <= 128)
+        {
+            m_client->send_binary(binary_header(name), std::move(bytes));
+            return;
+        }
+        message::list args(std::make_shared<std::string>(std::move(bytes)));
+        if (m_connected) m_client->send_event(m_nsp, name, args, -1, SIZE_MAX);
+        else m_packet_queue.emplace(m_nsp, args.to_array_message(name));
+    }
+
     void socket::impl::send_connect()
     {
         NULL_GUARD(m_client);
@@ -680,8 +700,7 @@ namespace sio
     {
         std::lock_guard<std::mutex> guard(m_packet_mutex);
         if (!m_client || !m_connected || !max_bytes) return false;
-        packet p(m_nsp, messages.to_array_message(name));
-        return m_client->try_send(p, max_bytes);
+        return m_client->send_event(m_nsp, name, messages, -1, max_bytes);
     }
 
     socket::queue_stats socket::impl::get_queue_stats()
@@ -768,6 +787,11 @@ namespace sio
     bool socket::try_emit(const std::string& name, const message::list& messages, size_t max_bytes)
     {
         return m_impl->try_emit(name, messages, max_bytes);
+    }
+
+    void socket::emit_binary(const std::string& name, std::string&& bytes)
+    {
+        m_impl->emit_binary(name, std::move(bytes));
     }
 
     void socket::emit(std::string const& name, message::list const& msglist, std::function<void (message::list const&)> const& ack)

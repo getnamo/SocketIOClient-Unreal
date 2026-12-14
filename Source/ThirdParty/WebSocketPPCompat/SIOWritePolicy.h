@@ -3,6 +3,7 @@
 
 #include <websocketpp/transport/asio/endpoint.hpp>
 #include <atomic>
+#include <functional>
 #include <memory>
 
 // Both plugin clients serialize sends and completion handlers on one I/O thread.
@@ -20,6 +21,7 @@ namespace sio_transport
         std::string joined;
         std::shared_ptr<std::atomic<size_t>> outstanding;
         size_t pending_bytes = 0;
+        std::function<void()> resume;
 
     public:
         using Base::Base;
@@ -38,6 +40,13 @@ namespace sio_transport
         {
             if (!outstanding) outstanding = counter;
             pending_bytes += bytes;
+        }
+
+        // Only the Socket.IO drain parks here. The connection's I/O thread
+        // serializes registration, completion and teardown.
+        void resume_after_write(std::function<void()> fn)
+        {
+            resume = std::move(fn);
         }
 
         // Restrict deduplication to dispatches made synchronously by send().
@@ -72,24 +81,32 @@ namespace sio_transport
             {
                 // Keep the counter tied to this session. A late completion must
                 // never return credit to a replacement connection.
-                handler = [counter = outstanding, bytes = pending_bytes, done = std::move(handler)]
+                handler = [this, counter = outstanding, bytes = pending_bytes, done = std::move(handler)]
                     (const websocketpp::lib::error_code& ec)
                 {
                     counter->fetch_sub(bytes, std::memory_order_relaxed);
+                    // Asio holds the connection until this handler returns.
+                    // Only a successful write can wake the parked drain.
+                    if (!ec && resume)
+                    {
+                        auto next = std::move(resume);
+                        resume = nullptr;
+                        Base::dispatch(std::move(next));
+                    }
                     done(ec);
                 };
                 pending_bytes = 0;
             }
-            // Fold small bursts into one Asio buffer. Leave bulk data on the
-            // scatter/gather path. WebSocket++ permits only one active write, so
-            // the backing storage is valid until the write completes.
-            constexpr size_t MaxPackedBytes = 16 * 1024;
+            // Fit a 64-event burst of 1 KiB attachments plus framing in one
+            // Asio buffer. Bulk frames stay on scatter/gather. WebSocket++
+            // permits only one active write, so joined stays valid until completion.
+            constexpr size_t MaxPackedBytes = 80 * 1024;
             if (buffers.size() >= 8)
             {
                 size_t total = 0;
                 for (const auto& part : buffers)
                 {
-                    if (part.len > MaxPackedBytes - total)
+                    if (part.len > 16 * 1024 || part.len > MaxPackedBytes - total)
                         return Base::async_write(buffers, std::move(handler));
                     total += part.len;
                 }

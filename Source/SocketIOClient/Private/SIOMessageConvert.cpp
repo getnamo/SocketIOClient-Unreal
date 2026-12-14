@@ -6,6 +6,16 @@
 
 DEFINE_LOG_CATEGORY(SocketIO);
 
+namespace
+{
+	std::string ToUtf8(FStringView Text)
+	{
+		if (Text.IsEmpty()) return {};
+		FTCHARToUTF8 Converted(Text.GetData(), Text.Len());
+		return std::string(Converted.Get(), Converted.Length());
+	}
+}
+
 TSharedPtr<FJsonValue> USIOMessageConvert::ToJsonValue(const sio::message::ptr& Message)
 {
 	if (Message == nullptr)
@@ -57,7 +67,9 @@ TSharedPtr<FJsonValue> USIOMessageConvert::ToJsonValue(const sio::message::ptr& 
 
 		for (const auto& MapPair : MessageMap)
 		{
-			InObject->SetField(FStringFromStd(MapPair.first), ToJsonValue(MapPair.second));
+			// SetField copies the view into the object's key storage.
+			FUTF8ToTCHAR Key(MapPair.first.data(), static_cast<int32>(MapPair.first.size()));
+			InObject->SetField(FStringView(Key.Get(), Key.Length()), ToJsonValue(MapPair.second));
 		}
 
 		return MakeShared<FJsonValueObject>(InObject);
@@ -145,7 +157,7 @@ sio::message::ptr USIOMessageConvert::ToSIOMessage(const TSharedPtr<FJsonValue>&
 		for (const auto& ItemPair : ValueTmap)
 		{
 			//important to use get_map() directly to insert the key in the correct map and not a pointer copy
-			ObjectMessage->get_map()[StdString(FString(*ItemPair.Key))] = ToSIOMessage(ItemPair.Value);
+			ObjectMessage->get_map()[ToUtf8(FStringView(*ItemPair.Key, ItemPair.Key.Len()))] = ToSIOMessage(ItemPair.Value);
 		}
 
 		return ObjectMessage;
@@ -159,13 +171,13 @@ sio::message::ptr USIOMessageConvert::ToSIOMessage(const TSharedPtr<FJsonValue>&
 //We assume utf8 in transport
 std::string USIOMessageConvert::StdString(const FString& UEString)
 {
-	FTCHARToUTF8 Converted(*UEString, UEString.Len());
-	return std::string(Converted.Get(), Converted.Length());
+	return ToUtf8(UEString);
 }
 
 FString USIOMessageConvert::FStringFromStd(const std::string& StdString)
 {
-	return FString(UTF8_TO_TCHAR(StdString.c_str()));
+	return FString::ConstructFromPtrSize(reinterpret_cast<const UTF8CHAR*>(StdString.data()),
+		static_cast<int32>(StdString.size()));
 }
 
 std::map<std::string, std::string> USIOMessageConvert::JsonObjectToStdStringMap(TSharedPtr<FJsonObject> InObject)
