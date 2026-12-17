@@ -1,4 +1,4 @@
-// Copyright 2018-current Getnamo. All Rights Reservedfrom UCUFileSubsystem. This component will be removed in the next stable version."
+// Copyright 2018-current Getnamo. All Rights Reserved
 
 
 #pragma once

@@ -1,3 +1,5 @@
+// Copyright 2018-current Getnamo. All Rights Reserved
+
 #include "CUMeasureTimer.h"
 #include "HAL/PlatformTime.h"
 

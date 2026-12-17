@@ -1,3 +1,5 @@
+// Copyright 2018-current Getnamo. All Rights Reserved
+
 #pragma once
 
 #include "Subsystems/EngineSubsystem.h"

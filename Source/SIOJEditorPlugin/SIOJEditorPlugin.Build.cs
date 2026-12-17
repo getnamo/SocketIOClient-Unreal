@@ -23,7 +23,7 @@ public class SIOJEditorPlugin : ModuleRules
 		
 		PrivateIncludePaths.AddRange(
 			new string[] {
-				"SIOJEditorPlugin/Private",
+				Path.Combine(ModuleDirectory, "Private"),
 				
 				// ... add other private include paths required here ...
 			});

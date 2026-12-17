@@ -1,3 +1,5 @@
+// Copyright 2018-current Getnamo. All Rights Reserved
+
 #include "CUFileSubsystem.h"
 #include "HAL/PlatformFileManager.h"
 #include "Misc/FileHelper.h"

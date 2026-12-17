@@ -1,3 +1,5 @@
+// Copyright 2018-current Getnamo. All Rights Reserved
+
 #include "CUOpusCoder.h"
 #include "CoreMinimal.h"
 

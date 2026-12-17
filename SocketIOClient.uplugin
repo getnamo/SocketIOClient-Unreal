@@ -9,7 +9,8 @@
 	"CreatedBy": "Getnamo",
 	"CreatedByURL": "http://getnamo.com",
 	"DocsURL": "https://github.com/getnamo/SocketIOClient-Unreal",
-	"MarketplaceURL": "com.epicgames.launcher://ue/marketplace/slug/socket-io-client",
+	"MarketplaceURL": "https://www.fab.com/listings/63fee1f3-966d-469b-a613-0ee56434daf5",
+	"FabURL": "com.epicgames.launcher://ue/Fab/product/63fee1f3-966d-469b-a613-0ee56434daf5",
 	"SupportURL": "https://github.com/getnamo/SocketIOClient-Unreal/issues",
 	"EnabledByDefault": true,
 	"CanContainContent": false,
@@ -20,7 +21,7 @@
 			"Name": "SocketIOClient",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac",
@@ -32,7 +33,7 @@
 			"Name": "SIOJson",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac",
@@ -44,7 +45,7 @@
 			"Name": "SocketIOLib",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac",
@@ -56,7 +57,7 @@
 			"Name": "CoreUtility",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac",
@@ -68,7 +69,7 @@
 			"Name": "WebSocketLib",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac",
@@ -80,7 +81,7 @@
 			"Name": "WebSocketClient",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac",
@@ -92,7 +93,7 @@
 			"Name": "SIOJEditorPlugin",
 			"Type": "Editor",
 			"LoadingPhase": "Default",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac"
@@ -102,7 +103,7 @@
 			"Name": "WebSocketClientTests",
 			"Type": "Editor",
 			"LoadingPhase": "Default",
-			"WhitelistPlatforms": [
+			"PlatformAllowList": [
 				"Win64",
 				"Linux",
 				"Mac"
