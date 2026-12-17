@@ -62,9 +62,9 @@ Some features in later versions of this plugin are not supported by earlier vers
  4. Copy *Plugins* folder into your Project root.
  5. Plugin should be now ready to use.
  
- ### Via Unreal Engine Marketplace (helps support plugin development and maintenance)
+ ### Via Fab (helps support plugin development and maintenance)
  
- Available at this link: [Socket.IO Client - Marketplace](https://www.unrealengine.com/marketplace/socket-io-client)
+ Available at this link: [Socket.IO Client - Fab](https://www.fab.com/listings/63fee1f3-966d-469b-a613-0ee56434daf5)
 
  ### Via Git clone
 
@@ -1025,7 +1025,7 @@ Works out of the box.
 
 ### Blueprint
 
-#### Marketplace
+#### Fab
 Works out of the box.
 
 #### Github
