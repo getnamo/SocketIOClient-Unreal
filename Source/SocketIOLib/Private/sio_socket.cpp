@@ -494,9 +494,11 @@ namespace sio
     {
         NULL_GUARD(m_client);
         decltype(m_acks) expired;
+        bool was_connected = false;
         {
             std::lock_guard<std::mutex> guard(m_packet_mutex);
-            if (m_connected.exchange(false))
+            was_connected = m_connected.exchange(false);
+            if (was_connected)
             {
                 // The server cannot ACK events from the lost session.
                 std::lock_guard<std::mutex> events(m_event_mutex);
@@ -506,12 +508,13 @@ namespace sio
 
         // No CONNECT reply can arrive on a lost transport. Cancel its timer but
         // keep the socket and bindings for on_open() to retry on a new transport.
-        if(!m_close_pending)
+        // Not on a connected socket: close() may be arming this timer (it sets m_close_pending last).
+        if(!was_connected && !m_close_pending)
         {
             m_connection_timer.reset();
         }
         // An explicit close still finishes after the transport callback.
-        else if(m_connection_timer)
+        else if(m_close_pending && m_connection_timer)
         {
             sio::socket::ptr self = m_client->find_socket(m_nsp);
             if(self)
