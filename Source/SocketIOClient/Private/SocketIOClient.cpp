@@ -23,17 +23,22 @@ public:
 	virtual void ShutdownModule() override;
 
 private:
-	//Guards PluginNativePointers, it's touched from the game thread and the release threads
-	FCriticalSection PointerSection;
+	//Shared with the release threads, which can outlive the module
+	struct FPointerRegistry
+	{
+		//Guards PluginNativePointers, it's touched from the game thread and the release threads
+		FCriticalSection PointerSection;
 
-	//All native pointers manages by the plugin
-	TArray<TSharedPtr<FSocketIONative>> PluginNativePointers;
+		//All native pointers managed by the plugin
+		TArray<TSharedPtr<FSocketIONative>> PluginNativePointers;
+
+		FThreadSafeBool bHasActiveNativePointers;
+	};
+	TSharedRef<FPointerRegistry> Registry = MakeShared<FPointerRegistry>();
 
 	//Shared pointers, these will typically be alive past game world lifecycles
 	TMap<FString, TSharedPtr<FSocketIONative>> SharedNativePointers;
 	TSet<TSharedPtr<FSocketIONative>> AllSharedPtrs;	//reverse lookup
-
-	FThreadSafeBool bHasActiveNativePointers;
 };
 
 
@@ -41,7 +46,7 @@ void FSocketIOClientModule::StartupModule()
 {
 	// This code will execute after your module is loaded into memory; the exact timing is specified in the .uplugin file per-module
 
-	PluginNativePointers.Empty();
+	Registry->PluginNativePointers.Empty();
 }
 
 void FSocketIOClientModule::ShutdownModule()
@@ -55,8 +60,8 @@ void FSocketIOClientModule::ShutdownModule()
 	*/
 	TArray<TSharedPtr<FSocketIONative>> AllActivePointers;
 	{
-		FScopeLock Lock(&PointerSection);
-		AllActivePointers = PluginNativePointers;
+		FScopeLock Lock(&Registry->PointerSection);
+		AllActivePointers = Registry->PluginNativePointers;
 	}
 	for (auto& Pointer : AllActivePointers)
 	{
@@ -66,7 +71,7 @@ void FSocketIOClientModule::ShutdownModule()
 
 	//Wait for all pointers to release
 	float Elapsed = 0.f;
-	while (bHasActiveNativePointers)
+	while (Registry->bHasActiveNativePointers)
 	{
 		FPlatformProcess::Sleep(0.01f);
 		Elapsed += 0.01f;
@@ -81,8 +86,8 @@ void FSocketIOClientModule::ShutdownModule()
 
 	//Native pointers will be automatically released by uninitialize components
 	{
-		FScopeLock Lock(&PointerSection);
-		PluginNativePointers.Empty();
+		FScopeLock Lock(&Registry->PointerSection);
+		Registry->PluginNativePointers.Empty();
 	}
 }
 
@@ -94,11 +99,11 @@ TSharedPtr<FSocketIONative> FSocketIOClientModule::NewValidNativePointer(const b
 	NewPointer->ClearAllCallbacks();
 
 	{
-		FScopeLock Lock(&PointerSection);
-		PluginNativePointers.Add(NewPointer);
+		FScopeLock Lock(&Registry->PointerSection);
+		Registry->PluginNativePointers.Add(NewPointer);
 	}
 	
-	bHasActiveNativePointers = true;
+	Registry->bHasActiveNativePointers = true;
 
 	return NewPointer;
 }
@@ -137,14 +142,14 @@ void FSocketIOClientModule::ReleaseNativePointer(TSharedPtr<FSocketIONative> Poi
 	}
 
 	//Release the pointer on the background thread pool, this can take ~ 1 sec per connection
-	FCULambdaRunnable::RunLambdaOnBackGroundThread([PointerToRelease, this]
+	FCULambdaRunnable::RunLambdaOnBackGroundThread([PointerToRelease, Registry = Registry]
 	{
 		if (PointerToRelease.IsValid())
 		{
 			//Ensure only one thread at a time removes from array 
 			{
-				FScopeLock Lock(&PointerSection);
-				PluginNativePointers.Remove(PointerToRelease);
+				FScopeLock Lock(&Registry->PointerSection);
+				Registry->PluginNativePointers.Remove(PointerToRelease);
 			}
 
 			//Disconnect, this can happen simultaneously
@@ -161,8 +166,8 @@ void FSocketIOClientModule::ReleaseNativePointer(TSharedPtr<FSocketIONative> Poi
 
 			//Update our active status
 			{
-				FScopeLock Lock(&PointerSection);
-				bHasActiveNativePointers = PluginNativePointers.Num() > 0;
+				FScopeLock Lock(&Registry->PointerSection);
+				Registry->bHasActiveNativePointers = Registry->PluginNativePointers.Num() > 0;
 			}
 		}
 	});
