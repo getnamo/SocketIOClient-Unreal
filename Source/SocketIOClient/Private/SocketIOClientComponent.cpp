@@ -8,6 +8,25 @@
 #include "SocketIOClient.h"
 #include "Engine/Engine.h"
 
+namespace
+{
+	//Drops the callback once ReplaceNativeClient swapped the client, also when already queued
+	template <typename... ArgTypes>
+	TFunction<void(ArgTypes...)> UnlessReplaced(const TSharedRef<std::atomic<uint32>>& Generation, TFunction<void(ArgTypes...)> Callback)
+	{
+		if (!Callback)
+		{
+			return nullptr;
+		}
+		return [Generation, BoundGeneration = Generation->load(), Callback = MoveTemp(Callback)](ArgTypes... Args)
+		{
+			if (Generation->load() == BoundGeneration)
+			{
+				Callback(Forward<ArgTypes>(Args)...);
+			}
+		};
+	}
+}
 
 USocketIOClientComponent::USocketIOClientComponent(const FObjectInitializer &init) : UActorComponent(init)
 {
@@ -139,8 +158,25 @@ void USocketIOClientComponent::SetupCallbacks()
 	// destroyed component.  TWeakObjectPtr::Get() returns null for pending-kill / destroyed objects.
 	TWeakObjectPtr<USocketIOClientComponent> WeakThis(this);
 
-	NativeClient->OnConnectedCallback = [WeakThis](const FString& InSocketId, const FString& InSessionId)
+	//Checked first: stale after ReplaceNativeClient, and SyncDisconnect's runs on the release thread
+	const TSharedRef<std::atomic<uint32>> Generation = NativeGeneration;
+	const uint32 MyGeneration = Generation->load();
+	auto IsCurrent = [Generation, MyGeneration](const TCHAR* What)
 	{
+		if (Generation->load() == MyGeneration)
+		{
+			return true;
+		}
+		UE_LOG(SocketIO, Log, TEXT("SocketIO: '%s' from a replaced client dropped."), What);
+		return false;
+	};
+
+	NativeClient->OnConnectedCallback = [WeakThis, IsCurrent](const FString& InSocketId, const FString& InSessionId)
+	{
+		if (!IsCurrent(TEXT("connected")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
@@ -157,8 +193,12 @@ void USocketIOClientComponent::SetupCallbacks()
 	// Broadcast on the live delegate, not a value-copy snapshot — SetupCallbacks runs in
 	// InitializeComponent (before BeginPlay), so handlers bound from BeginPlay would be
 	// missed by a snapshot taken here.
-	NativeClient->OnDisconnectedCallback = [WeakThis](const ESIOConnectionCloseReason Reason)
+	NativeClient->OnDisconnectedCallback = [WeakThis, IsCurrent](const ESIOConnectionCloseReason Reason)
 	{
+		if (!IsCurrent(TEXT("disconnected")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
@@ -167,8 +207,12 @@ void USocketIOClientComponent::SetupCallbacks()
 		}
 	};
 
-	NativeClient->OnNamespaceConnectedCallback = [WeakThis](const FString& Namespace)
+	NativeClient->OnNamespaceConnectedCallback = [WeakThis, IsCurrent](const FString& Namespace)
 	{
+		if (!IsCurrent(TEXT("namespace connected")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
@@ -177,16 +221,24 @@ void USocketIOClientComponent::SetupCallbacks()
 	};
 
 	// Broadcast on the live delegate (see OnDisconnectedCallback above for rationale).
-	NativeClient->OnNamespaceDisconnectedCallback = [WeakThis](const FString& Namespace)
+	NativeClient->OnNamespaceDisconnectedCallback = [WeakThis, IsCurrent](const FString& Namespace)
 	{
+		if (!IsCurrent(TEXT("namespace disconnected")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
 			Self->OnSocketNamespaceDisconnected.Broadcast(Namespace);
 		}
 	};
-	NativeClient->OnReconnectionCallback = [WeakThis](const uint32 AttemptCount, const uint32 DelayInMs)
+	NativeClient->OnReconnectionCallback = [WeakThis, IsCurrent](const uint32 AttemptCount, const uint32 DelayInMs)
 	{
+		if (!IsCurrent(TEXT("reconnection")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
@@ -209,8 +261,12 @@ void USocketIOClientComponent::SetupCallbacks()
 		}
 	};
 
-	NativeClient->OnFailCallback = [WeakThis]()
+	NativeClient->OnFailCallback = [WeakThis, IsCurrent]()
 	{
+		if (!IsCurrent(TEXT("fail")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
@@ -218,8 +274,12 @@ void USocketIOClientComponent::SetupCallbacks()
 		};
 	};
 
-	NativeClient->OnErrorCallback = [WeakThis](const FString& Error)
+	NativeClient->OnErrorCallback = [WeakThis, IsCurrent](const FString& Error)
 	{
+		if (!IsCurrent(TEXT("error")))
+		{
+			return;
+		}
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (Self && Self->NativeClient.IsValid())
 		{
@@ -516,6 +576,28 @@ void USocketIOClientComponent::SyncDisconnect()
 	NativeClient->SyncDisconnect();
 }
 
+bool USocketIOClientComponent::ReplaceNativeClient()
+{
+	//A plugin-scoped client is shared with other components
+	if (bPluginScopedConnection || !NativeClient.IsValid())
+	{
+		return false;
+	}
+
+	//First, so callbacks still on their way from the old client find themselves stale
+	NativeGeneration->fetch_add(1);
+	TSharedPtr<FSocketIONative> Old = MoveTemp(NativeClient);
+	NativeClient = ISocketIOClientModule::Get().NewValidNativePointer(bForceTLS, bShouldVerifyTLSCertificate);
+	SetupCallbacks();
+
+	//The old connection's reconnect state doesn't carry over
+	bIsHavingConnectionProblems = false;
+
+	//The release thread closes the old client and joins its network thread, however long that takes
+	ISocketIOClientModule::Get().ReleaseNativePointer(Old);
+	return true;
+}
+
 void USocketIOClientComponent::JoinNamespace(const FString& Namespace)
 {
 	NativeClient->JoinNamespace(Namespace);
@@ -670,7 +752,7 @@ void USocketIOClientComponent::EmitNative(const FString& EventName, const SIO_TE
 void USocketIOClientComponent::BindEventToGenericEvent(const FString& EventName, const FString& Namespace)
 {
 	TWeakObjectPtr<USocketIOClientComponent> WeakThis(this);
-	NativeClient->OnEvent(EventName, [WeakThis](const FString& Event, const TSharedPtr<FJsonValue>& EventValue)
+	OnNativeEvent(EventName, [WeakThis](const FString& Event, const TSharedPtr<FJsonValue>& EventValue)
 	{
 		USocketIOClientComponent* Self = WeakThis.Get();
 		if (!Self)
@@ -744,14 +826,14 @@ void USocketIOClientComponent::OnNativeEvent(const FString& EventName,
 	const FString& Namespace /*= FString(TEXT("/"))*/,
 	ESIOThreadOverrideOption ThreadOverride /*= USE_DEFAULT*/)
 {
-	NativeClient->OnEvent(EventName, CallbackFunction, Namespace, ThreadOverride);
+	NativeClient->OnEvent(EventName, UnlessReplaced(NativeGeneration, MoveTemp(CallbackFunction)), Namespace, ThreadOverride);
 }
 
 void USocketIOClientComponent::OnErrorEvent(TFunction< void(const FString&)> CallbackFunction,
 	const FString& Namespace /*= FString(TEXT("/"))*/,
 	ESIOThreadOverrideOption ThreadOverride  /*= USE_DEFAULT*/)
 {
-	NativeClient->OnError(CallbackFunction, Namespace, ThreadOverride);
+	NativeClient->OnError(UnlessReplaced(NativeGeneration, MoveTemp(CallbackFunction)), Namespace, ThreadOverride);
 }
 
 #if PLATFORM_WINDOWS
