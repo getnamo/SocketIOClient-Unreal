@@ -219,8 +219,8 @@ public:
 	* Swap in a fresh native client and release the current one on a background thread, so the next connection
 	* never waits for the previous one to finish closing. The old client's connection callbacks and events bound
 	* through this component are dropped (acks of earlier emits can still arrive). Bound events and settings made
-	* on the native client don't carry over. Call it with no Connect pending. Does nothing for a plugin-scoped
-	* connection. Returns whether it swapped.
+	* on the native client don't carry over. A Connect still waiting for the old connection to close is cancelled.
+	* Does nothing for a plugin-scoped connection. Returns whether it swapped.
 	*/
 	bool ReplaceNativeClient();
 

@@ -5,7 +5,7 @@
 #include "SocketIONative.h"
 #include "SIOMessageConvert.h"
 #include "CULambdaRunnable.h"
-#include "Runtime/Core/Public/HAL/ThreadSafeBool.h"
+#include "HAL/ThreadSafeCounter.h"
 
 #define LOCTEXT_NAMESPACE "FSocketIOClientModule"
 
@@ -32,7 +32,8 @@ private:
 		//All native pointers managed by the plugin
 		TArray<TSharedPtr<FSocketIONative>> PluginNativePointers;
 
-		FThreadSafeBool bHasActiveNativePointers;
+		//Not yet fully released, a pointer leaves the array before its connection has closed
+		FThreadSafeCounter NumActiveNativePointers;
 	};
 	TSharedRef<FPointerRegistry> Registry = MakeShared<FPointerRegistry>();
 
@@ -71,7 +72,7 @@ void FSocketIOClientModule::ShutdownModule()
 
 	//Wait for all pointers to release
 	float Elapsed = 0.f;
-	while (Registry->bHasActiveNativePointers)
+	while (Registry->NumActiveNativePointers.GetValue() > 0)
 	{
 		FPlatformProcess::Sleep(0.01f);
 		Elapsed += 0.01f;
@@ -103,7 +104,7 @@ TSharedPtr<FSocketIONative> FSocketIOClientModule::NewValidNativePointer(const b
 		Registry->PluginNativePointers.Add(NewPointer);
 	}
 	
-	Registry->bHasActiveNativePointers = true;
+	Registry->NumActiveNativePointers.Increment();
 
 	return NewPointer;
 }
@@ -147,9 +148,10 @@ void FSocketIOClientModule::ReleaseNativePointer(TSharedPtr<FSocketIONative> Poi
 		if (PointerToRelease.IsValid())
 		{
 			//Ensure only one thread at a time removes from array 
+			bool bRemoved = false;
 			{
 				FScopeLock Lock(&Registry->PointerSection);
-				Registry->PluginNativePointers.Remove(PointerToRelease);
+				bRemoved = Registry->PluginNativePointers.Remove(PointerToRelease) > 0;
 			}
 
 			//Disconnect, this can happen simultaneously
@@ -164,10 +166,10 @@ void FSocketIOClientModule::ReleaseNativePointer(TSharedPtr<FSocketIONative> Poi
 				PointerToRelease->SyncShutdown();
 			}
 
-			//Update our active status
+			//Closed now. ShutdownModule can release a pointer a second time, count it once.
+			if (bRemoved)
 			{
-				FScopeLock Lock(&Registry->PointerSection);
-				Registry->bHasActiveNativePointers = Registry->PluginNativePointers.Num() > 0;
+				Registry->NumActiveNativePointers.Decrement();
 			}
 		}
 	});
