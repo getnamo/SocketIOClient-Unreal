@@ -341,6 +341,9 @@ class ISslCertificateManager;
 
         void close_impl(close::status::value const& code, std::string const& reason);
 
+        // close() without cancelling a waiting connect(), for the network thread
+        void request_close();
+
         struct outgoing_packet
         {
             std::string header;
@@ -415,6 +418,12 @@ class ISslCertificateManager;
         unsigned int m_ping_timeout;
 
         std::unique_ptr<std::thread> m_network_thread;
+
+        // Held while m_network_thread is started or joined, connect() and sync_close() can overlap
+        std::mutex m_thread_mutex;
+
+        // Bumped by every close(), so a connect() still waiting for the previous connection knows it was cancelled
+        std::atomic<unsigned> m_close_requests{0};
 
         packet_manager m_packet_mgr;
 

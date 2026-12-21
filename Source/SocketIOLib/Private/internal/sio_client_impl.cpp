@@ -104,6 +104,8 @@ namespace sio
     template<typename client_type>
     void client_impl<client_type>::connect(const string& uri, const map<string, string>& query, const map<string, string>& headers, const message::ptr& auth, const std::string& path /*= "socket.io"*/)
     {
+        const unsigned close_requests = m_close_requests;
+        lock_guard<mutex> thread_guard(m_thread_mutex);
 
         if (m_reconn_timer)
         {
@@ -125,6 +127,12 @@ namespace sio
                 //if we are connected, do nothing.
                 return;
             }
+        }
+        if (m_close_requests != close_requests)
+        {
+            //closed while we waited for the previous connection
+            m_con_state = con_closed;
+            return;
         }
         m_con_state = con_opening;
         m_reconn_made = 0;
@@ -163,6 +171,11 @@ namespace sio
         m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::connect_impl, this, m_base_url));
         m_network_thread.reset(new thread(std::bind(&client_impl<client_type>::run_loop, this)));//uri lifecycle?
 
+        if (m_close_requests != close_requests)
+        {
+            //a close() since the check above may have been overwritten by con_opening
+            request_close();
+        }
     }
 
     template<typename client_type>
@@ -216,6 +229,13 @@ namespace sio
     template<typename client_type>
     void client_impl<client_type>::close()
     {
+        ++m_close_requests;
+        request_close();
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::request_close()
+    {
         m_con_state = con_closing;
         this->sockets_invoke_void(&sio::socket::close);
         m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::close_impl, this, close::status::normal, "End by user"));
@@ -224,9 +244,15 @@ namespace sio
     template<typename client_type>
     void client_impl<client_type>::sync_close()
     {
-        m_con_state = con_closing;
-        this->sockets_invoke_void(&sio::socket::close);
-        m_client.get_io_service().dispatch(std::bind(&client_impl<client_type>::close_impl, this, close::status::normal, "End by user"));
+        // Outside the lock, a connect() holding it may be waiting for this very close
+        close();
+
+        lock_guard<mutex> thread_guard(m_thread_mutex);
+        if (m_con_state == con_opening || m_con_state == con_opened)
+        {
+            // A later connect() took the lock first, joining it would wait for a live connection
+            request_close();
+        }
         if (m_network_thread)
         {
             m_network_thread->join();
@@ -676,7 +702,7 @@ namespace sio
     {
         if (m_con_state == con_closing) {
             LOG("Connection failed while closing." << endl);
-            this->close();
+            this->request_close();
             return;
         }
 
@@ -713,7 +739,7 @@ namespace sio
         if (m_con_state == con_closing) {
             LOG("Connection opened while closing." << endl);
             m_con = con;    // close_impl() only closes m_con, without this the connection stays open
-            this->close();
+            this->request_close();
             return;
         }
 
