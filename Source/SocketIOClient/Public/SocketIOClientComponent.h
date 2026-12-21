@@ -5,6 +5,7 @@
 
 #include "Components/ActorComponent.h"
 #include "SocketIONative.h"
+#include <atomic>
 #include "Runtime/Engine/Classes/Engine/LatentActionManager.h"
 #include "SocketIOClientComponent.generated.h"
 
@@ -213,6 +214,15 @@ public:
 	void Disconnect();
 
 	void SyncDisconnect();
+
+	/**
+	* Swap in a fresh native client and release the current one on a background thread, so the next connection
+	* never waits for the previous one to finish closing. The old client's connection callbacks and events bound
+	* through this component are dropped (acks of earlier emits can still arrive). Bound events and settings made
+	* on the native client don't carry over. Call it with no Connect pending. Does nothing for a plugin-scoped
+	* connection. Returns whether it swapped.
+	*/
+	bool ReplaceNativeClient();
 
 	/**
 	* Join a desired namespace. Keep in mind that emitting to a namespace will auto-join it
@@ -518,4 +528,7 @@ protected:
 
 	FCriticalSection AllocationSection;
 	TSharedPtr<FSocketIONative> NativeClient;
+
+	//Bumped by ReplaceNativeClient, shared and atomic for the release thread
+	TSharedRef<std::atomic<uint32>> NativeGeneration = MakeShared<std::atomic<uint32>>(0u);
 };
