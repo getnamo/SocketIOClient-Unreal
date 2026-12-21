@@ -38,7 +38,10 @@ namespace UnrealBuildTool.Rules
             else if (Target.Platform == UnrealTargetPlatform.IOS)
             {
                 isLibrarySupported = true;
-                PublicDefinitions.Add("FORCE_ANSI_ALLOCATOR=1");
+
+                //FORCE_ANSI_ALLOCATOR can't be set here, UnrealBuildTool defines it for every module. If a distribution build
+                //crashes on connect (#442), set this in the project's Target.cs for iOS:
+                //StaticAllocator = StaticAllocatorType.Ansi; bOverrideBuildEnvironment = true;
             }
             else if (Target.Platform == UnrealTargetPlatform.Mac)
             {
