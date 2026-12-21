@@ -114,6 +114,8 @@ namespace sio
         void on_open();
         
         void on_disconnect();
+
+        void finish_close();
         
         void on_message_packet(packet const& p);
         

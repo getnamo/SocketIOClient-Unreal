@@ -234,6 +234,7 @@ class ISslCertificateManager;
             inline socket_void_fn socket_on_close() { return &sio::socket::on_close; }
             inline socket_void_fn socket_on_disconnect() { return &sio::socket::on_disconnect; }
             inline socket_void_fn socket_on_open() { return &sio::socket::on_open; }
+            inline socket_void_fn socket_finish_close() { return &sio::socket::finish_close; }
         };
 
     template<typename client_type>

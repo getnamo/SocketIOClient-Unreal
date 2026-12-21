@@ -247,17 +247,22 @@ namespace sio
         // Outside the lock, a connect() holding it may be waiting for this very close
         close();
 
-        lock_guard<mutex> thread_guard(m_thread_mutex);
-        if (m_con_state == con_opening || m_con_state == con_opened)
         {
-            // A later connect() took the lock first, joining it would wait for a live connection
-            request_close();
+            lock_guard<mutex> thread_guard(m_thread_mutex);
+            if (m_con_state == con_opening || m_con_state == con_opened)
+            {
+                // A later connect() took the lock first, joining it would wait for a live connection
+                request_close();
+            }
+            if (m_network_thread)
+            {
+                m_network_thread->join();
+                m_network_thread.reset();
+            }
         }
-        if (m_network_thread)
-        {
-            m_network_thread->join();
-            m_network_thread.reset();
-        }
+
+        // The network thread may have ended before it got to a socket's close
+        this->sockets_invoke_void(socket_finish_close());
     }
 
     template<typename client_type>

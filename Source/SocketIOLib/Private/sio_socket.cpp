@@ -168,6 +168,8 @@ namespace sio
         void on_message_packet(packet const& packet);
         
         void on_disconnect();
+
+        void finish_close();
         
     private:
         
@@ -189,6 +191,8 @@ namespace sio
         void timeout_connection(const lib::error_code &ec);
         
         void send_connect();
+
+        void start_close_timer();
         
         void send_packet(packet& p);
         const std::string& binary_header(const std::string& name);
@@ -219,6 +223,9 @@ namespace sio
 
         // close() is waiting on m_connection_timer for a reply, to its DISCONNECT or to a CONNECT still in flight
         std::atomic<bool> m_close_pending{false};
+
+        // close() was called on a connected socket and its on_close() is still due
+        std::atomic<bool> m_leaving{false};
 
         // on_close() can be reached from two threads at once: the io thread
         // (close-timer callback) and the client's teardown thread
@@ -363,6 +370,7 @@ namespace sio
     {
         NULL_GUARD(m_client);
         m_close_pending = false;    // a new CONNECT replaces any earlier close
+        m_leaving = false;
         packet p(packet::type_connect, m_nsp, m_client->resolve_auth(m_auth));
         m_client->send(p);
         m_connection_timer.reset(new asio_sockio::system_timer(m_client->get_io_service()));
@@ -383,10 +391,6 @@ namespace sio
             packet p(packet::type_disconnect, m_nsp);
             send_packet(p);
             
-            if(!m_connection_timer)
-            {
-                m_connection_timer.reset(new asio_sockio::system_timer(m_client->get_io_service()));
-            }
             // Pin the owning socket so the deferred on_close can never run on
             // a freed impl. If the socket is no longer registered, teardown is
             // already being handled elsewhere — skip the deferred close.
@@ -395,24 +399,64 @@ namespace sio
             {
                 return;
             }
-            lib::error_code ec;
-            m_connection_timer->expires_from_now(std::chrono::milliseconds(3000), ec);
-            m_connection_timer->async_wait([this, self](const asio_sockio::error_code& timer_ec)
-            {
-                // Cancelled (connection re-established, or teardown already ran
-                // on_close directly) — the deferred close must not fire.
-                if(timer_ec)
-                {
-                    return;
-                }
-                on_close();
-            });
+            m_leaving = true;
             m_close_pending = true;
+            // The network thread owns the timer, it may be handling a transport loss right now
+            m_client->get_io_service().post([this, self]
+            {
+                start_close_timer();
+            });
         }
         else if(!m_rejected && !m_client->opened())
         {
             // The whole client is closing, so a CONNECT still in flight won't be answered either
             m_close_pending = true;
+        }
+    }
+    
+    void socket::impl::start_close_timer()
+    {
+        NULL_GUARD(m_client);
+        if(!m_leaving)
+        {
+            return;
+        }
+        if(!m_connected)
+        {
+            // The transport went first, no reply is coming
+            on_close();
+            return;
+        }
+        sio::socket::ptr self = m_client->find_socket(m_nsp);
+        if(!self)
+        {
+            return;
+        }
+        if(!m_connection_timer)
+        {
+            m_connection_timer.reset(new asio_sockio::system_timer(m_client->get_io_service()));
+        }
+        lib::error_code ec;
+        m_connection_timer->expires_from_now(std::chrono::milliseconds(3000), ec);
+        m_connection_timer->async_wait([this, self](const asio_sockio::error_code& timer_ec)
+        {
+            // Cancelled (connection re-established, or teardown already ran
+            // on_close directly) — the deferred close must not fire.
+            if(timer_ec)
+            {
+                return;
+            }
+            on_close();
+        });
+    }
+
+    // After the network thread ended, for a close() it never got to. Left alone, the socket
+    // would be closed by the next connection's run loop instead.
+    void socket::impl::finish_close()
+    {
+        if(m_leaving)
+        {
+            on_close();
         }
     }
     
@@ -508,7 +552,7 @@ namespace sio
 
         // No CONNECT reply can arrive on a lost transport. Cancel its timer but
         // keep the socket and bindings for on_open() to retry on a new transport.
-        // Not on a connected socket: close() may be arming this timer (it sets m_close_pending last).
+        // Not on a connected socket: it has no CONNECT in flight, only close() uses the timer then.
         if(!was_connected && !m_close_pending)
         {
             m_connection_timer.reset();
@@ -835,6 +879,11 @@ namespace sio
     void socket::on_disconnect()
     {
         m_impl->on_disconnect();
+    }
+
+    void socket::finish_close()
+    {
+        m_impl->finish_close();
     }
 }
 
