@@ -821,13 +821,14 @@ void FSocketIONative::SetupInternalCallbacks()
 			{
 				if (Self->bCallbackOnGameThread)
 				{
-					Self->GameCallbacks->Enqueue([WeakSelf]
+					//Captured here, this thread rewrites them on the next close or connect
+					Self->GameCallbacks->Enqueue([WeakSelf, ConnectedSocketId = Self->SocketId, ConnectedSessionId = Self->SessionId]
 					{
 						if (TSharedPtr<FSocketIONative> HopSelf = WeakSelf.Pin())
 						{
 							if (HopSelf->OnConnectedCallback)
 							{
-								HopSelf->OnConnectedCallback(HopSelf->SocketId, HopSelf->SessionId);
+								HopSelf->OnConnectedCallback(ConnectedSocketId, ConnectedSessionId);
 							}
 						}
 					});
