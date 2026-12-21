@@ -387,6 +387,8 @@ class ISslCertificateManager;
 
         void on_message(connection_hdl con, message_ptr msg);
 
+        void close_transport(connection_hdl con);
+
         //socketio callbacks
         void on_handshake(message::ptr const& message);
 

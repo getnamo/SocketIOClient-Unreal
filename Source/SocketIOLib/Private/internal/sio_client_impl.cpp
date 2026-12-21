@@ -697,9 +697,24 @@ namespace sio
         }
     }
 
+    // websocketpp only shuts the TCP socket down. When the peer stops answering, the reads and
+    // writes still pending on it never complete and keep the run loop, and whoever joins it, waiting.
     template<typename client_type>
-    void client_impl<client_type>::on_fail(connection_hdl)
+    void client_impl<client_type>::close_transport(connection_hdl con)
     {
+        lib::error_code ec;
+        if (auto connection = m_client.get_con_from_hdl(con, ec))
+        {
+            asio_sockio::error_code ignored;
+            connection->get_raw_socket().close(ignored);
+        }
+    }
+
+    template<typename client_type>
+    void client_impl<client_type>::on_fail(connection_hdl con)
+    {
+        close_transport(con);
+
         if (m_con_state == con_closing) {
             LOG("Connection failed while closing." << endl);
             this->request_close();
@@ -766,6 +781,7 @@ namespace sio
         {
             code = conn_ptr->get_local_close_code();
         }
+        close_transport(con);
 
         m_con.reset();
         discard_outgoing();
