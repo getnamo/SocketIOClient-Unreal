@@ -26,6 +26,9 @@ public:
 	FString GetUrl(const FString& Host = TEXT("127.0.0.1"), const FString& Path = TEXT("/")) const;
 	FString GetCACertificatePEM() const;
 
+	/** Messages received since Start */
+	int32 GetNumMessages() const;
+
 private:
 	struct FImpl;
 	TUniquePtr<FImpl> Impl;

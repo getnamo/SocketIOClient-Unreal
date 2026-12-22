@@ -3,6 +3,7 @@
 #include "WebSocketTestServer.h"
 #include "WebSocketTestIncludes.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -127,6 +128,7 @@ namespace WebSocketTestServer
 		virtual bool Start(FCertificates* Certificates) = 0;
 		virtual void Stop() = 0;
 		virtual int32 GetPort() const = 0;
+		virtual int32 GetNumMessages() const = 0;
 	};
 
 	template<typename ServerType>
@@ -207,6 +209,11 @@ namespace WebSocketTestServer
 			return Port;
 		}
 
+		virtual int32 GetNumMessages() const override
+		{
+			return NumMessages;
+		}
+
 	private:
 		bool Validate(websocketpp::connection_hdl Hdl)
 		{
@@ -233,6 +240,7 @@ namespace WebSocketTestServer
 
 		void HandleMessage(websocketpp::connection_hdl Hdl, FMessagePtr Message)
 		{
+			++NumMessages;
 			websocketpp::lib::error_code Error;
 			FConnectionPtr Connection = Endpoint.get_con_from_hdl(Hdl, Error);
 			if (!Connection)
@@ -317,6 +325,7 @@ namespace WebSocketTestServer
 
 		FCertificates* Certificates = nullptr;
 		int32 Port = 0;
+		std::atomic<int32> NumMessages{0};
 		std::thread Thread;
 		ServerType Endpoint;
 	};
@@ -368,6 +377,11 @@ void FWebSocketTestServer::Stop()
 int32 FWebSocketTestServer::GetPort() const
 {
 	return Impl->Server.IsValid() ? Impl->Server->GetPort() : 0;
+}
+
+int32 FWebSocketTestServer::GetNumMessages() const
+{
+	return Impl->Server.IsValid() ? Impl->Server->GetNumMessages() : 0;
 }
 
 FString FWebSocketTestServer::GetUrl(const FString& Host, const FString& Path) const

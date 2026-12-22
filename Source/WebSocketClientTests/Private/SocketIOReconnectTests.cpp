@@ -524,6 +524,36 @@ bool FSocketIOWriteBudgetTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIOEmitBeforeCloseTest, "SocketIOClient.EmitBeforeClose",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FSocketIOEmitBeforeCloseTest::RunTest(const FString& Parameters)
+{
+	FWebSocketTestServer Server;
+	if (!TestTrue(TEXT("Server started"), Server.Start(false))) return false;
+	int32 Expected = 0;
+	// One event, and more than fit one burst
+	for (const int32 Events : { 1, 100 })
+	{
+		for (int32 Round = 0; Round < 20; ++Round)
+		{
+			std::atomic<bool> Open{false};
+			sio::client Client(false, false);
+			Client.set_path("bindings");
+			Client.set_reconnect_attempts(0);
+			Client.set_socket_open_listener([&](const std::string&) { Open = true; });
+			Client.connect(TCHAR_TO_UTF8(*Server.GetUrl()));
+			if (!TestTrue(TEXT("Connected"), WebSocketTest::WaitFor([&]() { return Open.load(); }))) return false;
+			for (int32 Index = 0; Index < Events; ++Index) Client.socket_shared()->emit("last", std::string(4096, 'x'));
+			Client.sync_close();
+			Expected += Events + 1;	// the namespace CONNECT counts too
+		}
+	}
+	WebSocketTest::WaitFor([&]() { return Server.GetNumMessages() >= Expected; }, 1.f);
+	TestEqual(TEXT("Messages received"), Server.GetNumMessages(), Expected);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIOCallbackOrderTest, "SocketIOClient.GameThreadOrder",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
 
