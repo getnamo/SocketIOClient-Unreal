@@ -97,8 +97,9 @@ namespace sio
     template<typename client_type>
     client_impl<client_type>::~client_impl()
     {
-        this->sockets_invoke_void(socket_on_close());
+        // The network thread closes sockets too, so it has to end first
         sync_close();
+        this->sockets_invoke_void(socket_on_close());
     }
 
     template<typename client_type>
@@ -156,12 +157,13 @@ namespace sio
         set_query(query);
 
         m_http_headers = headers;
-		m_auth = auth;
-        for (std::map<const std::string, socket::ptr>::iterator it = m_sockets.begin(); it != m_sockets.end(); ++it)
         {
-            it->second.get()->set_auth(m_auth);
-            it->second->connect();  //explicit connect clears a previous rejection, sent once the transport opens
+            // The application can add a namespace on another thread meanwhile
+            lock_guard<mutex> guard(m_socket_mutex);
+            m_auth = auth;
+            for (auto& entry : m_sockets) entry.second->set_auth(m_auth);
         }
+        this->sockets_invoke_void(&sio::socket::connect);   //explicit connect clears a previous rejection, sent once the transport opens
 
         if (path != ""){
             m_path = path;

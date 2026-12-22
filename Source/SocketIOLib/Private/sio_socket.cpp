@@ -192,6 +192,8 @@ namespace sio
         
         void send_connect();
 
+        void connect_if_idle();
+
         void start_close_timer();
         
         void send_packet(packet& p);
@@ -227,9 +229,8 @@ namespace sio
         // close() was called on a connected socket and its on_close() is still due
         std::atomic<bool> m_leaving{false};
 
-        // on_close() can be reached from two threads at once: the io thread
-        // (close-timer callback) and the client's teardown thread
-        // (~client_impl invokes it directly). Only one may run the teardown.
+        // on_close() can be reached from the io thread and, once that has ended,
+        // from the one closing the client. Only one may run the teardown.
         std::atomic<bool> m_close_invoked;
 
         std::queue<packet> m_packet_queue;
@@ -385,7 +386,9 @@ namespace sio
     
     void socket::impl::close()
     {
-        NULL_GUARD(m_client);
+        // Read once, on_close() clears it on the network thread
+        sio::client_impl_base* const client = m_client;
+        NULL_GUARD(client);
         if(m_connected)
         {
             packet p(packet::type_disconnect, m_nsp);
@@ -394,7 +397,7 @@ namespace sio
             // Pin the owning socket so the deferred on_close can never run on
             // a freed impl. If the socket is no longer registered, teardown is
             // already being handled elsewhere — skip the deferred close.
-            sio::socket::ptr self = m_client->find_socket(m_nsp);
+            sio::socket::ptr self = client->find_socket(m_nsp);
             if(!self)
             {
                 return;
@@ -402,12 +405,12 @@ namespace sio
             m_leaving = true;
             m_close_pending = true;
             // The network thread owns the timer, it may be handling a transport loss right now
-            m_client->get_io_service().post([this, self]
+            client->get_io_service().post([this, self]
             {
                 start_close_timer();
             });
         }
-        else if(!m_rejected && !m_client->opened())
+        else if(!m_rejected && !client->opened())
         {
             // The whole client is closing, so a CONNECT still in flight won't be answered either
             m_close_pending = true;
@@ -462,8 +465,24 @@ namespace sio
     
     void socket::impl::connect()
     {
-        NULL_GUARD(m_client);
+        // Read once, on_close() clears it on the network thread
+        sio::client_impl_base* const client = m_client;
+        NULL_GUARD(client);
         m_rejected = false;
+        // The network thread owns the timer, and may be sending the CONNECT itself right now.
+        // Pinned like in close(), a socket no longer registered is already torn down.
+        if(sio::socket::ptr self = client->find_socket(m_nsp))
+        {
+            client->get_io_service().dispatch([this, self]
+            {
+                connect_if_idle();
+            });
+        }
+    }
+
+    void socket::impl::connect_if_idle()
+    {
+        NULL_GUARD(m_client);
         // An armed connection timer means a connect is already in flight
         if(!m_connected && !m_connection_timer && m_client->opened())
         {
@@ -494,9 +513,7 @@ namespace sio
 
     void socket::impl::on_close()
     {
-        // The close-timer callback (io thread) and ~client_impl's direct call
-        // (teardown thread) can both reach this on a live socket; teardown is
-        // terminal (remove_socket below), so it must run exactly once.
+        // Teardown is terminal (remove_socket below), so it must run exactly once.
         if(m_close_invoked.exchange(true))
         {
             return;
