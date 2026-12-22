@@ -219,6 +219,27 @@ bool FSocketIOStalledCloseTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIOStalledHeartbeatTest, "SocketIOClient.LinkLoss.StalledHeartbeat",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FSocketIOStalledHeartbeatTest::RunTest(const FString& Parameters)
+{
+	FWebSocketTestServer Server;
+	if (!TestTrue(TEXT("Server started"), Server.Start(true))) return false;
+	FRelay Relay(Server.GetPort());
+	std::atomic<bool> bOpen{false}, bClosed{false};
+	sio::client Client(true, false);
+	Client.set_path("silent");	// a heartbeat every 0.1 s that never comes
+	Client.set_reconnect_attempts(0);
+	Client.set_socket_open_listener([&](const std::string&) { bOpen = true; });
+	Client.set_close_listener([&](const sio::client::close_reason&) { bClosed = true; });
+	Client.connect(TCHAR_TO_UTF8(*Relay.GetUrl(TEXT("wss"))));
+	if (!TestTrue(TEXT("Connected"), WaitFor([&]() { return bOpen.load(); }))) return false;
+	Relay.bStall = true;
+	TestTrue(TEXT("Closed without waiting for the peer"), WaitFor([&]() { return bClosed.load(); }, 2.f));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIOReleasePendingConnectTest, "SocketIOClient.LinkLoss.ReleasePendingConnect",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
 

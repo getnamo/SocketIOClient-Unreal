@@ -57,6 +57,8 @@ using namespace std;
 
 #define LOG(x)
 
+DEFINE_LOG_CATEGORY_STATIC(LogSocketIOLib, Log, All);
+
 using std::chrono::milliseconds;
 
 namespace sio
@@ -603,7 +605,11 @@ namespace sio
         m_ping_timeout_timer->async_wait([this](const asio_sockio::error_code& ec)
         {
             if (!ec && m_ping_timeout_timer && m_ping_timeout_timer->expiry() <= std::chrono::steady_clock::now())
+            {
                 protocol_error(opened() ? "Ping timeout" : "Handshake timeout");
+                // A server that stopped answering won't answer the close either
+                close_transport(m_con);
+            }
         });
     }
 
@@ -611,6 +617,7 @@ namespace sio
     void client_impl<client_type>::protocol_error(const char* reason)
     {
         if (m_con_state != con_opening && m_con_state != con_opened) return;
+        UE_LOG(LogSocketIOLib, Warning, TEXT("SocketIO closes the connection: %s"), UTF8_TO_TCHAR(reason));
         m_packet_mgr.reset();
         close_impl(close::status::policy_violation, reason);
     }
@@ -1016,7 +1023,7 @@ namespace sio
             asio_sockio::ssl::context::no_tlsv1_1, ec);
         if (ec)
         {
-            UE_LOG(LogTemp, Warning, TEXT("SocketIO TLS init failed: %s"), UTF8_TO_TCHAR(ec.message().c_str()));
+            UE_LOG(LogSocketIOLib, Warning, TEXT("SocketIO TLS init failed: %s"), UTF8_TO_TCHAR(ec.message().c_str()));
         }
 
         if (verify_mode != asio_sockio::ssl::verify_peer)
@@ -1033,7 +1040,7 @@ namespace sio
         else
 #endif
         {
-            UE_LOG(LogTemp, Warning, TEXT("SocketIO: SSL module isn't loaded, no trusted certificates to verify the server with"));
+            UE_LOG(LogSocketIOLib, Warning, TEXT("SocketIO: SSL module isn't loaded, no trusted certificates to verify the server with"));
         }
 
         ctx->set_verify_mode(asio_sockio::ssl::verify_peer, ec);
