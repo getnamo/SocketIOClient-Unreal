@@ -491,6 +491,8 @@ namespace sio
         }
         else
         {
+            // What was emitted before the close goes out ahead of the close frame
+            while (send_burst()) {}
             lib::error_code ec;
             m_client.close(m_con, code, reason, ec);
         }
@@ -509,10 +511,21 @@ namespace sio
     template<typename client_type>
     void client_impl<client_type>::drain_outgoing()
     {
+        if (send_burst()) get_io_service().post([this] { drain_outgoing(); });
+    }
+
+    template<typename client_type>
+    bool client_impl<client_type>::send_burst()
+    {
         TRACE_CPUPROFILER_EVENT_SCOPE(SocketIO_DrainOutgoing);
         lib::error_code ec;
         auto connection = m_client.get_con_from_hdl(m_con, ec);
-        if (ec || !connection || !opened()) return discard_outgoing();
+        // Not opened(), a close() clears that before the network thread gets here
+        if (ec || !connection || connection->get_state() != session::state::open)
+        {
+            discard_outgoing();
+            return false;
+        }
 
         // A header and its attachments are one queue item. Never interleave
         // producers, and yield between bounded bursts for reads and heartbeats.
@@ -544,7 +557,7 @@ namespace sio
                 if (m_outgoing.empty())
                 {
                     m_drain_scheduled = false;
-                    return;
+                    return false;
                 }
                 const size_t writing = m_writing->load(std::memory_order_relaxed);
                 if (writing >= MaxPreparedBytes)
@@ -553,7 +566,7 @@ namespace sio
                     {
                         if (session == m_writing && opened()) drain_outgoing();
                     });
-                    return;
+                    return false;
                 }
                 // Transfer ready events and their admission credit together.
                 // The event crossing either limit stays whole, even for a
@@ -573,7 +586,6 @@ namespace sio
             }
             for (int32 i = start; i < batch.Num(); ++i)
             {
-                if (!opened()) return discard_outgoing();
                 auto& item = batch[i];
                 ec = send_owned(frame::opcode::text, item.header);
                 if (!ec && item.owned_binary)
@@ -586,11 +598,12 @@ namespace sio
                 if (ec)
                 {
                     discard_outgoing();
-                    return protocol_error("Failed to send Socket.IO packet");
+                    protocol_error("Failed to send Socket.IO packet");
+                    return false;
                 }
             }
         }
-        get_io_service().post([this] { drain_outgoing(); });
+        return true;
     }
 
     template<typename client_type>

@@ -360,6 +360,8 @@ class ISslCertificateManager;
         bool m_drain_scheduled = false;
         bool enqueue(outgoing_packet&& item, size_t max_bytes);
         void drain_outgoing();
+        // Returns whether to go on with another burst
+        bool send_burst();
         void discard_outgoing();
 
         std::chrono::steady_clock::time_point m_attachment_deadline;
