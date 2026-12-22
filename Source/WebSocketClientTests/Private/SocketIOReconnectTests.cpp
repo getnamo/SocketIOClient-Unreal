@@ -100,6 +100,63 @@ bool FSocketIOReconnectBindingsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIOJoinWhileOpeningTest, "SocketIOClient.JoinWhileOpening",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FSocketIOJoinWhileOpeningTest::RunTest(const FString& Parameters)
+{
+	FWebSocketTestServer Server;
+	if (!TestTrue(TEXT("Server started"), Server.Start(false))) return false;
+	int32 Wrong = 0;
+	for (int32 Round = 0; Round < 200; ++Round)
+	{
+		std::atomic<int> Joins{0};
+		sio::client Client(false, false);
+		Client.set_path("bindings");
+		Client.set_reconnect_attempts(0);
+		auto Room = Client.socket_shared("/room");
+		Room->on("ready", [&](sio::event&) { ++Joins; });
+		Client.connect(TCHAR_TO_UTF8(*Server.GetUrl()));
+		// Join in the moment the network thread sends the namespace's CONNECT too
+		const double End = FPlatformTime::Seconds() + 5.0;
+		while (!Client.opened() && FPlatformTime::Seconds() < End) {}
+		Room->connect();
+		WebSocketTest::WaitFor([&]() { return Joins > 0; });
+		// The server would answer a second CONNECT right behind the first
+		FPlatformProcess::Sleep(0.002f);
+		Wrong += Joins != 1;
+		Client.sync_close();
+	}
+	TestEqual(TEXT("Rounds without exactly one CONNECT"), Wrong, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIODestroyWhileJoiningTest, "SocketIOClient.DestroyWhileJoining",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FSocketIODestroyWhileJoiningTest::RunTest(const FString& Parameters)
+{
+	FWebSocketTestServer Server;
+	if (!TestTrue(TEXT("Server started"), Server.Start(false))) return false;
+	for (int32 Round = 0; Round < 1000; ++Round)
+	{
+		std::atomic<bool> Open{false};
+		sio::client Client(false, false);
+		Client.set_path("bindings");
+		Client.set_reconnect_attempts(0);
+		Client.set_socket_open_listener([&](const std::string&) { Open = true; });
+		Client.socket_shared("/room");
+		Client.connect(TCHAR_TO_UTF8(*Server.GetUrl()));
+		const double End = FPlatformTime::Seconds() + 5.0;
+		while (!Open && FPlatformTime::Seconds() < End) {}
+		if (!TestTrue(TEXT("Connected"), Open.load())) return false;
+		// The answer for the second one is a few microseconds behind the first
+		const double DestroyAt = FPlatformTime::Seconds() + FMath::FRandRange(0.0, 0.000003);
+		while (FPlatformTime::Seconds() < DestroyAt) {}
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSocketIOBinaryDeliveryTest, "SocketIOClient.BinaryDelivery",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
 
